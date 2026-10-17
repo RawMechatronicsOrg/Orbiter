@@ -357,6 +357,17 @@ def test_a_node_without_a_sensor_orientation_is_not_guessed(
         asyncio.run(camera_io.capture_preset(True))
 
 
+def test_an_explicit_sensor_preset_pins_a_node_capture(phone: FakePhone) -> None:
+    previous = model.camera_preset
+    model.update(camera_preset="sensor0")
+    try:
+        assert asyncio.run(camera_io.capture_preset(True)) == "sensor0"
+        model.update(camera_preset="sm22")   # not a sensor* preset: the sensor decides
+        assert asyncio.run(camera_io.capture_preset(True)) == "sensor90"
+    finally:
+        model.update(camera_preset=previous)
+
+
 def test_ip_webcam_keeps_the_operator_preset(phone: FakePhone) -> None:
     model.update(camera_preset="sm22")
     assert asyncio.run(camera_io.capture_preset(False)) == "sm22"

@@ -573,12 +573,22 @@ async def capture_preset(is_node: bool) -> str:
     A capture node shoots sensor-native pixels (EXIF says "no rotation"), so
     its preset follows the camera's sensor orientation — the rotation that
     turns those pixels upright for a phone mounted in its natural (portrait)
-    orientation, which is how the rig holds it. IP Webcam keeps the operator's
+    orientation, which is how the rig holds it — unless the operator set an
+    explicit `sensor0/90/180/270` as `model.camera_preset` for a phone mounted
+    some other way (the v2 bench holds it landscape, upside down, and keeps
+    those pixels as they are: `sensor0`). IP Webcam keeps the operator's
     `model.camera_preset`. Raises `ShotError` when the node does not say —
     a capture must not guess its orientation."""
     if not is_node:
         return model.camera_preset
+    if model.camera_preset in SENSOR_PRESETS:
+        return model.camera_preset
     return _sensor_preset(await _capabilities(_require_base()))
+
+
+#: Presets that pin a capture node's photo rotation instead of following its
+#: sensor orientation (see `capture_preset`).
+SENSOR_PRESETS = frozenset(f"sensor{deg}" for deg in (0, 90, 180, 270))
 
 
 #: Profile operations the UI may run on the node (`POST /camera/node/{op}`).

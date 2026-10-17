@@ -107,6 +107,19 @@ async def _cmd_set_camera_url(args: dict[str, Any]) -> dict[str, Any]:
     return {"camera_url": url}
 
 
+async def _cmd_set_camera_preset(args: dict[str, Any]) -> dict[str, Any]:
+    """Photo orientation preset `{preset}` — a `camera_adapter.PRESETS` name.
+    A capture node follows its sensor orientation (a portrait-mounted phone)
+    unless the preset is an explicit `sensor0/90/180/270`, which pins it for
+    a phone mounted another way."""
+    from camera_adapter import PRESETS
+    name = str(args.get("preset", "")).strip()
+    if name not in PRESETS:
+        raise CommandError(f"set_camera_preset: preset must be one of {sorted(PRESETS)}")
+    model.update(camera_preset=name)
+    return {"camera_preset": name}
+
+
 #: ChArUco board geometry fields the UI can set, with the coercion to apply.
 #: These are already persisted model fields (see PERSISTED_FIELDS) consumed by
 #: calibration.py's `_board_spec_from_model`.
@@ -896,6 +909,7 @@ _COMMANDS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
     "set_machine_config": _cmd_set_machine_config,
     "set_render_pref": _cmd_set_render_pref,
     "set_camera_url": _cmd_set_camera_url,
+    "set_camera_preset": _cmd_set_camera_preset,
     "set_board_params": _cmd_set_board_params,
     "set_endpoints": _cmd_set_endpoints,
     "set_stereo_rig": _cmd_set_stereo_rig,
