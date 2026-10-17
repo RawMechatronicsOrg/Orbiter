@@ -71,6 +71,15 @@ else
     MATCH_GPU_FLAG="--FeatureMatching.use_gpu=0"
 fi
 
+# Longest side of the undistorted dense workspace. PatchMatch time grows with
+# the pixel count, so full-size phone stills (4080 px) cost ~6x a 1600 px run.
+# Unset keeps COLMAP's default: no cap.
+DENSE_MAX_IMAGE_SIZE="${ORBITER_COLMAP_DENSE_MAX_IMAGE_SIZE:-}"
+DENSE_SIZE_FLAG=""
+if [[ -n "$DENSE_MAX_IMAGE_SIZE" ]]; then
+    DENSE_SIZE_FLAG="--max_image_size ${DENSE_MAX_IMAGE_SIZE}"
+fi
+
 # Object masks (colmap/masks/generate_colmap_masks.py) — picked up
 # automatically when the session has a non-empty masks/ dir. White = keep
 # features, black = suppress (the static room).
@@ -149,6 +158,7 @@ echo "  session id : ${SID}"
 echo "  session dir: ${SESSION_DIR}"
 echo "  use GPU    : $([[ $USE_GPU == 1 ]] && echo yes || echo no)"
 echo "  masks      : $([[ -n $MASK_FLAG ]] && echo "$MASKS_DIR" || echo none)"
+echo "  dense size : ${DENSE_MAX_IMAGE_SIZE:-full}"
 echo "  dry run    : $([[ $DRY_RUN == 1 ]] && echo yes || echo no)"
 
 if (( DRY_RUN == 0 )); then
@@ -187,7 +197,8 @@ step "5/7 image_undistorter (sparse/0 -> dense/)" \
         --image_path    "$IMAGE_PATH" \
         --input_path    "$SPARSE_OUT" \
         --output_path   "$DENSE_DIR" \
-        --output_type   COLMAP
+        --output_type   COLMAP \
+        $DENSE_SIZE_FLAG
 
 step "6/7 patch_match_stereo" \
     colmap patch_match_stereo \
