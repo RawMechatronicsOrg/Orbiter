@@ -646,6 +646,16 @@ def _capture_nodes(
     return out
 
 
+#: The last scan-preview cloud and everything it depends on. The cloud costs
+#: one rig-graph camera pose per planned point — ~0.4 s for a 361-point plan —
+#: and `build_scene` runs on every model change, the 25 Hz pose frames
+#: included: recomputing it each time saturated the event loop, so every
+#: request and every "move done" waited ~0.5 s in the queue. The cloud is in
+#: platform-local coordinates, independent of the live AZ, so it only changes
+#: with the plan or the geometry.
+_preview_cache: tuple[str, list[float]] | None = None
+
+
 def _scan_preview_nodes(
     model: ModelState,
     math_anchor: tuple[float, float, float],
@@ -654,25 +664,30 @@ def _scan_preview_nodes(
     """A point-cloud preview of the active MotionPlanner path — the discrete
     ring-grid sampled at each planned camera position. The cloud sits under
     the rotating platform so it swirls with the live AZ."""
+    global _preview_cache
     mp = model.motion_plan or {}
     d = mp.get("discrete") or {}
-    path = plan_scan_path(
+    plan = (
         float(d.get("el_start_deg", 0.0)),
         float(d.get("el_max_deg", 60.0)),
         int(d.get("el_steps", 4)),
         float(d.get("az_step_deg", 20.0)),
     )
-    if not path:
-        return []
     geom = _geom_params(model)
-    positions: list[float] = []
-    for pt in path:
-        pose = camera_pose_at(pt.az_deg, pt.el_deg, geom)
-        positions.extend(
-            _to_platform_local(
-                pose.camera_xyz_mm, pt.az_deg, math_anchor, subj_centre,
+    key = repr((plan, geom, math_anchor, subj_centre))
+    if _preview_cache is None or _preview_cache[0] != key:
+        positions: list[float] = []
+        for pt in plan_scan_path(*plan):
+            pose = camera_pose_at(pt.az_deg, pt.el_deg, geom)
+            positions.extend(
+                _to_platform_local(
+                    pose.camera_xyz_mm, pt.az_deg, math_anchor, subj_centre,
+                )
             )
-        )
+        _preview_cache = (key, positions)
+    positions = _preview_cache[1]
+    if not positions:
+        return []
     # Node type is `point_cloud` (the UI registry name); a `points` type would
     # render as an empty group and the preview would be invisible.
     return [_node(
