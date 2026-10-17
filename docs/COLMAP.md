@@ -116,12 +116,15 @@ refines in two stages:
 2. **Frames** — the arm is held and the frames and intrinsics are freed, for
    what is left per photo (azimuth stop error, encoder noise).
 
-Ring 0 is the rig's reference sensor. COLMAP's bundle adjuster freezes every
-sensor of a rig whose reference sensor has no images in the problem, so the
-reference cannot be the lens-less base itself; the rig frame is the ring-0
-camera instead, which turns with the table. Ring 0 therefore keeps its prior
-pose in the arm stage, the other rings are measured relative to it, and the
-frames stage corrects ring 0's photos.
+One ring is the rig's reference sensor — by default the middle one
+(`sfm_priors_to_colmap.py --ref-ring` overrides it). COLMAP's bundle adjuster
+freezes every sensor of a rig whose reference sensor has no images in the
+problem, so the reference cannot be the lens-less base itself; the rig frame
+is the reference ring's camera instead, which turns with the table. That ring
+keeps its prior pose in the arm stage, the other rings are measured relative
+to it, and the frames stage corrects its photos. The first test used ring 0,
+the noisiest ring (low elevation, mostly room in view), and ring 1 came out
+level with it — hence the middle ring.
 
 Each sensor is its own COLMAP camera, and COLMAP refines each camera on its
 own, so the intrinsics are refined first on the single-camera model (two
@@ -149,7 +152,7 @@ Two causes stand out. The static room, seen behind the table, gives false
 tracks (they land on the rotation axis as a vertical "column"); the masks
 (`colmap/masks --method geometric`) remove it. And ring 0, the reference, is
 the noisiest ring (low elevation, mostly room in view) while being held at
-its prior; a mid-elevation reference ring would anchor the frames better.
+its prior; the reference is now the middle ring by default.
 
 Once the rig has been ChArUco-calibrated, the exporter embeds the solved
 intrinsics (rotated to match the stored-pixel orientation) instead of the

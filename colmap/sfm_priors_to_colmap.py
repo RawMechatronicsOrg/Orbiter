@@ -45,17 +45,20 @@ turntable becomes a COLMAP rig instead of one free pose per photo:
 
   * each elevation ring is one sensor with its own camera (same intrinsics):
     the arm holds one pose through a ring;
-  * the reference sensor is ring 0. COLMAP's bundle adjuster freezes every
-    sensor of a rig whose reference sensor has no images in the problem, so
-    the rig frame cannot be the lens-less turntable base itself. It is the
-    ring-0 camera instead, which spins with the base: ``rig_from_world`` is
-    ``ring0_from_base · base_from_world`` (still the azimuth spin alone) and
-    each other ring's ``sensor_from_rig`` is ``ring_from_base · ring0_from_base⁻¹``;
+  * the reference sensor is one ring (``--ref-ring``, default the middle one).
+    COLMAP's bundle adjuster freezes every sensor of a rig whose reference
+    sensor has no images in the problem, so the rig frame cannot be the
+    lens-less turntable base itself. It is the reference ring's camera
+    instead, which spins with the base: ``rig_from_world`` is
+    ``ref_from_base · base_from_world`` (still the azimuth spin alone) and each
+    other ring's ``sensor_from_rig`` is ``ring_from_base · ref_from_base⁻¹``.
+    The reference is held at its prior while the frames are, so it should be
+    a well-seen ring: the lowest one looks mostly at the room;
   * each photo is one frame.
 
 The priors carry the poses in the base frame (``rig.sensors[]`` =
 ``ring_from_base``, ``images[].rig_from_world`` = ``base_from_world``); the
-conversion to the ring-0 frame happens here.
+conversion to the reference ring's frame happens here.
 
 The database gets the same layout (one camera per ring, the rig sensors,
 frame data bound to the ring cameras), so ``point_triangulator`` and
@@ -112,10 +115,11 @@ class _FrameBinding:
 
 @dataclass(frozen=True)
 class _RigLayout:
-    """The turntable rig: ring ``r`` uses camera ``1 + r``; ring 0 (camera 1)
-    is the reference sensor."""
+    """The turntable rig: ring ``r`` uses camera ``1 + r``; ring ``ref`` is the
+    reference sensor."""
 
     ring_from_base: tuple[tuple[float, ...], ...]   # arm pose per ring, base frame
+    ref: int
 
     @property
     def rings(self) -> int:
@@ -126,15 +130,19 @@ class _RigLayout:
 
     @property
     def ref_camera(self) -> int:
-        return self.ring_camera(0)
+        return self.ring_camera(self.ref)
+
+    @property
+    def other_rings(self) -> list[int]:
+        return [r for r in range(self.rings) if r != self.ref]
 
     def sensor_from_rig(self, ring: int) -> tuple[float, ...]:
-        """Ring pose relative to the ring-0 camera (identity for ring 0)."""
-        return _compose(self.ring_from_base[ring], _inverse(self.ring_from_base[0]))
+        """Ring pose relative to the reference ring's camera."""
+        return _compose(self.ring_from_base[ring], _inverse(self.ring_from_base[self.ref]))
 
     def rig_from_world(self, base_from_world: tuple[float, ...]) -> tuple[float, ...]:
-        """The frame pose: the ring-0 camera at this azimuth."""
-        return _compose(self.ring_from_base[0], base_from_world)
+        """The frame pose: the reference ring's camera at this azimuth."""
+        return _compose(self.ring_from_base[self.ref], base_from_world)
 
 
 def _die(msg: str, code: int = 1) -> None:
@@ -373,9 +381,10 @@ def _write_db_pose_priors(db_path: Path, kept: list) -> int:
         conn.close()
 
 
-def _rig_layout(priors: dict, images: list[dict]) -> _RigLayout:
+def _rig_layout(priors: dict, images: list[dict], ref_ring: int | None = None) -> _RigLayout:
     """The priors' ``rig`` block as camera ids + per-ring arm poses; every image
-    must name its ring and carry its ``rig_from_world``."""
+    must name its ring and carry its ``rig_from_world``. ``ref_ring`` None =
+    the middle ring."""
     rig = priors.get("rig")
     if not isinstance(rig, dict) or not rig.get("sensors"):
         _die("--rig needs a 'rig' block in the priors — re-export them from the server")
@@ -385,7 +394,10 @@ def _rig_layout(priors: dict, images: list[dict]) -> _RigLayout:
     for img in images:
         if "ring" not in img or not isinstance(img.get("rig_from_world"), dict):
             _die(f"image {img.get('file')!r} has no ring / rig_from_world — re-export the priors")
-    return _RigLayout(ring_from_base=tuple(_read_pose(s) for s in sensors))
+    ref = len(sensors) // 2 if ref_ring is None else ref_ring
+    if not 0 <= ref < len(sensors):
+        _die(f"--ref-ring {ref} out of range 0..{len(sensors) - 1}")
+    return _RigLayout(ring_from_base=tuple(_read_pose(s) for s in sensors), ref=ref)
 
 
 def _database_has_rig_sensors(db_path: Path) -> bool:
@@ -457,7 +469,8 @@ def _model_intrinsics(model_dir: Path, intrinsics: dict) -> list[float]:
 def _write_db_rig(db_path: Path, layout: _RigLayout, image_ring: dict[int, int],
                   params: list[float] | None = None) -> int:
     """Re-shape the database into the turntable rig: one camera per ring (all
-    with the same intrinsics), one rig whose reference sensor is ring 0, every
+    with the same intrinsics), one rig whose reference sensor is the reference
+    ring, every
     frame bound to its image's ring camera. Idempotent. Returns the rig id."""
     conn = sqlite3.connect(db_path)
     try:
@@ -490,7 +503,7 @@ def _write_db_rig(db_path: Path, layout: _RigLayout, image_ring: dict[int, int],
         conn.execute("DELETE FROM rig_sensors")
         conn.execute("UPDATE rigs SET ref_sensor_id = ?, ref_sensor_type = ? WHERE rig_id = ?",
                      (layout.ref_camera, _SENSOR_CAMERA, rig_id))
-        for ring in range(1, layout.rings):
+        for ring in layout.other_rings:
             # sensor_from_rig blob: qw qx qy qz tx ty tz, little-endian doubles
             # (what rig_configurator writes for its [qw, qx, qy, qz] input).
             conn.execute(
@@ -508,20 +521,21 @@ def _write_db_rig(db_path: Path, layout: _RigLayout, image_ring: dict[int, int],
 def _write_rig_rigs_txt(path: Path, rig_id: int, layout: _RigLayout) -> None:
     sensors = " ".join(
         f"CAMERA {layout.ring_camera(ring)} 1 {_pose_text(layout.sensor_from_rig(ring))}"
-        for ring in range(1, layout.rings)
+        for ring in layout.other_rings
     )
     with path.open("w", encoding="utf-8") as fh:
         fh.write(
             "# Rig list with one line of data per rig:\n"
             "#   RIG_ID, NUM_SENSORS, REF_SENSOR_TYPE, REF_SENSOR_ID, "
             "SENSORS[] as (SENSOR_TYPE, SENSOR_ID, HAS_POSE, [QW, QX, QY, QZ, TX, TY, TZ])\n"
-            "# Number of rigs: 1 (turntable; one sensor per elevation ring, ring 0 the reference)\n"
+            "# Number of rigs: 1 (turntable; one sensor per elevation ring, one of them the reference)\n"
         )
         fh.write(f"{rig_id} {layout.rings} CAMERA {layout.ref_camera} {sensors}\n".rstrip() + "\n")
 
 
 def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None,
-            rig: bool = False, intrinsics_from: Path | None = None) -> None:
+            rig: bool = False, intrinsics_from: Path | None = None,
+            ref_ring: int | None = None) -> None:
     if not priors_path.is_file():
         _die(f"priors file not found: {priors_path}")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -560,7 +574,7 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None,
     if rig:
         if database_path is None:
             _die("--rig needs --database")
-        layout = _rig_layout(priors, images)
+        layout = _rig_layout(priors, images, ref_ring)
 
     if database_path is not None:
         if layout is None and (model_params is not None
@@ -667,7 +681,7 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None,
         print(f"populated {n_pp} pose_priors rows (CARTESIAN centres)")
         if layout is not None:
             print(f"turntable rig: {layout.rings} ring cameras (1..{layout.rings}), "
-                  f"reference ring 0 = camera {layout.ref_camera}")
+                  f"reference ring {layout.ref} = camera {layout.ref_camera}")
 
 
 def extractor_flags(priors_path: Path) -> str:
@@ -719,6 +733,13 @@ def main(argv: list[str] | None = None) -> int:
              "priors' 'rig' block)",
     )
     parser.add_argument(
+        "--ref-ring",
+        type=int,
+        default=None,
+        help="with --rig: the ring whose camera is the rig reference (default: the "
+             "middle ring; the lowest one mostly sees the room)",
+    )
+    parser.add_argument(
         "--intrinsics-from",
         type=Path,
         default=None,
@@ -738,7 +759,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.output_dir is None:
         parser.error("output_dir is required unless --emit-extractor-flags")
     convert(args.input_json, args.output_dir, args.database, rig=args.rig,
-            intrinsics_from=args.intrinsics_from)
+            intrinsics_from=args.intrinsics_from, ref_ring=args.ref_ring)
     return 0
 
 

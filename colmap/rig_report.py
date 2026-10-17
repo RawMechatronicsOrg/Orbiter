@@ -11,11 +11,12 @@ predicted (the priors' ``rig`` block, camera-from-base in the turntable's
 stationary base frame, mm). The difference is the arm's error at that
 elevation: the EL compliance curve, measured from the photos.
 
-The refined model's sensors are relative to ring 0, the rig's reference
-(``sfm_priors_to_colmap.py --rig``), and the arm stage holds the frames — the
-ring-0 camera at each azimuth — at their priors. So a refined ring pose in the
-base frame is ``sensor_from_rig · ring0_from_base(prior)``, and every shift is
-measured against ring 0 as the priors place it.
+The refined model's sensors are relative to the rig's reference ring
+(``sfm_priors_to_colmap.py --rig``, read back from ``rigs.txt``), and the arm
+stage holds the frames — that ring's camera at each azimuth — at their priors.
+So a refined ring pose in the base frame is
+``sensor_from_rig · ref_from_base(prior)``, and every shift is measured against
+the reference ring as the priors place it.
 
 Usage::
 
@@ -77,14 +78,17 @@ def _elevation(c: list[float]) -> float:
     return math.degrees(math.atan2(c[2], math.hypot(c[0], c[1])))
 
 
-def _read_rig_sensors(model_dir: Path) -> dict[int, list[float]]:
-    """``{camera_id: [qw, qx, qy, qz, tx, ty, tz]}`` for every posed sensor
-    in ``rigs.txt`` (the reference sensor has no pose line)."""
+def _read_rig_sensors(model_dir: Path) -> tuple[int, dict[int, list[float]]]:
+    """The reference sensor's camera id and ``{camera_id: [qw, qx, qy, qz,
+    tx, ty, tz]}`` for every posed sensor in ``rigs.txt`` (the reference has
+    no pose)."""
     sensors: dict[int, list[float]] = {}
+    ref = 0
     for line in (model_dir / "rigs.txt").read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         f = line.split()
+        ref = int(f[3])
         i = 4  # past RIG_ID NUM_SENSORS REF_SENSOR_TYPE REF_SENSOR_ID
         while i < len(f):
             sensor_id, has_pose = int(f[i + 1]), int(f[i + 2])
@@ -92,7 +96,7 @@ def _read_rig_sensors(model_dir: Path) -> dict[int, list[float]]:
             if has_pose:
                 sensors[sensor_id] = [float(v) for v in f[i:i + 7]]
                 i += 7
-    return sensors
+    return ref, sensors
 
 
 def _pose(s: dict) -> list[float]:
@@ -101,18 +105,19 @@ def _pose(s: dict) -> list[float]:
 
 def report(priors_path: Path, model_dir: Path) -> dict:
     priors = json.loads(priors_path.read_text(encoding="utf-8"))
-    refined = _read_rig_sensors(model_dir)
+    ref_camera, refined = _read_rig_sensors(model_dir)
+    ref_ring = ref_camera - 1  # sfm_priors_to_colmap --rig numbering
     sensors = sorted(priors["rig"]["sensors"], key=lambda s: int(s["ring"]))
-    ring0_from_base = _matrix(_pose(sensors[0]))
+    ref_from_base = _matrix(_pose(sensors[ref_ring]))
     rings = []
     for s in sensors:
         ring = int(s["ring"])
         camera_id = 1 + ring     # sfm_priors_to_colmap --rig numbering
         prior = _matrix(_pose(s))
-        if ring == 0:
+        if ring == ref_ring:
             found = prior        # the reference: held at its prior
         elif camera_id in refined:
-            found = _compose(_matrix(refined[camera_id]), ring0_from_base)
+            found = _compose(_matrix(refined[camera_id]), ref_from_base)
         else:
             continue
         cp, cf = _centre(prior), _centre(found)
@@ -121,7 +126,7 @@ def report(priors_path: Path, model_dir: Path) -> dict:
             "ring": ring,
             "el_deg": s["el_deg"],
             "images": s["images"],
-            "reference": ring == 0,
+            "reference": ring == ref_ring,
             "centre_prior_mm": cp,
             "centre_refined_mm": cf,
             "centre_shift_mm": d,
@@ -137,7 +142,7 @@ def report(priors_path: Path, model_dir: Path) -> dict:
         "frame": priors["rig"].get("frame"),
         "note": "camera-from-base poses; centres and shifts in the base frame "
                 "(mm, +Z up the AZ axis, +X along the arm at az=0), relative to "
-                "ring 0 at its prior (the rig's reference)",
+                f"ring {ref_ring} at its prior (the rig's reference)",
         "rings": rings,
     }
 
@@ -151,11 +156,12 @@ def main(argv: list[str]) -> int:
     print("ring   EL   imgs  shift mm (x, y, z)      |shift|  rot deg  centre EL prior -> refined  radius prior -> refined")
     for r in out["rings"]:
         dx, dy, dz = r["centre_shift_mm"]
-        print(f"{r['ring']:>4} {r['el_deg']:>5.1f} {r['images']:>5}  "
+        print(f"{r['ring']:>4}{'*' if r['reference'] else ' '}{r['el_deg']:>5.1f} {r['images']:>5}  "
               f"({dx:+6.2f}, {dy:+6.2f}, {dz:+6.2f})  {r['centre_shift_norm_mm']:6.2f}  "
               f"{r['rotation_change_deg']:6.2f}   "
               f"{r['centre_elevation_prior_deg']:6.2f} -> {r['centre_elevation_refined_deg']:6.2f}        "
               f"{r['radius_prior_mm']:6.1f} -> {r['radius_refined_mm']:6.1f}")
+    print("(* = the rig's reference ring, held at its prior)")
     print(f"wrote {argv[3]}")
     return 0
 

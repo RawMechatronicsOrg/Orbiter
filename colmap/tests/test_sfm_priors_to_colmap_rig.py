@@ -160,7 +160,7 @@ def test_inverse_undoes_a_pose():
 def test_rig_shapes_database_and_text_model_alike(scene):
     tmp, db, priors = scene
     out = tmp / "sparse_priors"
-    conv.convert(priors, out, db, rig=True)
+    conv.convert(priors, out, db, rig=True, ref_ring=0)
     data = _priors()
     ring_from_base = [conv._read_pose(s) for s in data["rig"]["sensors"]]
 
@@ -200,9 +200,9 @@ def test_rig_shapes_database_and_text_model_alike(scene):
 
 def test_rig_rerun_is_idempotent(scene):
     tmp, db, priors = scene
-    conv.convert(priors, tmp / "a", db, rig=True)
+    conv.convert(priors, tmp / "a", db, rig=True, ref_ring=0)
     first = _db_layout(db)
-    conv.convert(priors, tmp / "b", db, rig=True)
+    conv.convert(priors, tmp / "b", db, rig=True, ref_ring=0)
     assert _db_layout(db) == first
     for name in ("cameras.txt", "rigs.txt", "frames.txt", "images.txt"):
         assert (tmp / "a" / name).read_text() == (tmp / "b" / name).read_text()
@@ -210,7 +210,7 @@ def test_rig_rerun_is_idempotent(scene):
 
 def test_plain_mode_puts_a_rig_database_back_on_one_camera(scene):
     tmp, db, priors = scene
-    conv.convert(priors, tmp / "a", db, rig=True)
+    conv.convert(priors, tmp / "a", db, rig=True, ref_ring=0)
     conv.convert(priors, tmp / "b", db, rig=False)
     layout = _db_layout(db)
     assert layout["cameras"] == [1]
@@ -231,7 +231,7 @@ def test_intrinsics_from_a_model_reach_the_text_model_and_every_db_camera(scene)
     (refined / "cameras.txt").write_text(
         "# Camera list\n1 OPENCV 4080 3060 " + " ".join(str(v) for v in new) + "\n",
         encoding="utf-8")
-    conv.convert(priors, tmp / "a", db, rig=True, intrinsics_from=refined)
+    conv.convert(priors, tmp / "a", db, rig=True, intrinsics_from=refined, ref_ring=0)
 
     cams = [l.split() for l in (tmp / "a" / "cameras.txt").read_text().splitlines()
             if not l.startswith("#")]
@@ -252,7 +252,7 @@ def test_intrinsics_from_must_match_the_camera_model(scene):
     refined.mkdir()
     (refined / "cameras.txt").write_text("1 PINHOLE 4080 3060 1 2 3 4\n", encoding="utf-8")
     with pytest.raises(SystemExit):
-        conv.convert(priors, tmp / "a", db, rig=True, intrinsics_from=refined)
+        conv.convert(priors, tmp / "a", db, rig=True, intrinsics_from=refined, ref_ring=0)
 
 
 def test_rig_needs_the_rig_block(scene):
@@ -261,7 +261,7 @@ def test_rig_needs_the_rig_block(scene):
     del data["rig"]
     priors.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(SystemExit):
-        conv.convert(priors, tmp / "a", db, rig=True)
+        conv.convert(priors, tmp / "a", db, rig=True, ref_ring=0)
 
 
 def test_rig_report_recovers_a_known_arm_shift(tmp_path):
@@ -290,3 +290,28 @@ def test_rig_report_recovers_a_known_arm_shift(tmp_path):
     assert rings[1]["centre_shift_mm"] == pytest.approx(
         [c_true[k] - c_prior[k] for k in range(3)], abs=1e-9)
     assert rings[1]["rotation_change_deg"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_default_reference_is_the_middle_ring(scene):
+    """With two rings the middle one is ring 1: it becomes the reference, ring 0
+    the posed sensor, and every image keeps its physical pose."""
+    tmp, db, priors = scene
+    conv.convert(priors, tmp / "a", db, rig=True)
+    data = _priors()
+    ring_from_base = [conv._read_pose(s) for s in data["rig"]["sensors"]]
+    layout = _db_layout(db)
+    assert layout["rigs"] == [(1, 2, 0)]
+    assert list(layout["sensors"]) == [1]
+    assert _same_pose(layout["sensors"][1],
+                      conv._compose(ring_from_base[0], conv._inverse(ring_from_base[1])))
+    img_lines = [l.split() for l in (tmp / "a" / "images.txt").read_text().splitlines()
+                 if l and not l.startswith("#")]
+    for line, img in zip(img_lines, data["images"]):
+        want = conv._compose(ring_from_base[img["ring"]], conv._read_pose(img["rig_from_world"]))
+        assert _same_pose([float(v) for v in line[1:8]], want, 1e-6)
+
+
+def test_ref_ring_out_of_range_is_refused(scene):
+    tmp, db, priors = scene
+    with pytest.raises(SystemExit):
+        conv.convert(priors, tmp / "a", db, rig=True, ref_ring=5)
