@@ -142,7 +142,22 @@ checked before the hours of dense reconstruction.
 | `rounds` | 7.8 | 1.27 px | 2.26 mm |
 | `rig`, intrinsics refined per ring (overfits) | 11.3 | 1.03 px | 1.55 mm |
 | `rig`, ChArUco intrinsics held | 6.4 | 1.31 px | 2.44 mm |
-| `rig`, shared refined intrinsics (current) | 8.3 | 1.27 px | 2.24 mm |
+| `rig`, shared refined intrinsics | 8.3 | 1.27 px | 2.24 mm |
+| `rounds` + motion masks | 7.9 | 1.20 px | 1.17 mm |
+| `rig` + motion masks, middle reference ring | 8.1 | 1.23 px | 1.21 mm |
+
+With `colmap/masks --method motion --no-edge-refine` (the per-ring
+background median; it keeps 27–62 % of each frame — disc, board, object) the
+stray points above the table dropped from 4844 to 248, the table plane
+halved, `rounds` converged in five rounds (8 min instead of ~35) and the rig's
+arm stage became stable (track length 5.910 → 5.912 between rounds instead of
+jumping). `--method geometric` keeps 69–97 % of the frame, most of the room.
+
+The masked rig's arm curve is smooth and monotonic. Relative to the middle
+ring, the arm turns 12 % more per degree than the model's EL scale of 0.85
+says — the photos give ~0.97 — and the camera's distance from the AZ/EL
+origin grows from 206 to 229 mm between 0° and 75°, which the model keeps at
+213 mm: the elevation axis does not pass where the model puts it.
 
 The rig matches `rounds` on quality. Its arm curve (`rig_calibration.json`)
 shows the expected trend — the camera sits higher and farther out than the
