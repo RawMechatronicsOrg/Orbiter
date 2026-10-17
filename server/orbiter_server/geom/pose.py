@@ -23,16 +23,18 @@ import numpy as np
 
 from .angles import deg2rad
 from .rig import (
+    FRAME_AZ,
     FRAME_CAMERA,
     FRAME_CAMERA_OBJ,
     MountTransform,
     build_rig_graph,
 )
-from .transforms import Quat, Vec3, matrix_to_quat
+from .transforms import RX180, Quat, Vec3, homogeneous, matrix_to_quat, quat_to_matrix
 
 __all__ = [
     "Vec3", "Quat", "MountTransform", "Pose", "GeomParams",
     "compute_camera_pose", "compute_camera_pose_x", "camera_pose_at",
+    "turntable_split_at",
 ]
 
 
@@ -199,22 +201,29 @@ def _level_camera_quat(camera: Vec3, look_at: Vec3) -> Quat:
     return matrix_to_quat(rot)
 
 
+def _calibrated_angles(az_deg: float, el_deg: float, geom: GeomParams) -> tuple[float, float]:
+    """Encoder angles with the calibrated path's corrections applied: the AZ
+    harmonics and the EL scale."""
+    if geom.az_harm is not None and any(geom.az_harm):
+        # Same harmonic model as calibration.az_encoder_corrected — core
+        # can't import it across the server layer, so the formula is
+        # mirrored here. 2 coeffs = first harmonic; 4 = first + second.
+        h = geom.az_harm
+        r = math.radians(az_deg)
+        az_deg = az_deg + h[0] * math.sin(r) + h[1] * math.cos(r)
+        if len(h) >= 4:
+            az_deg += h[2] * math.sin(2 * r) + h[3] * math.cos(2 * r)
+    if geom.el_scale is not None:
+        el_deg = el_deg * geom.el_scale
+    return az_deg, el_deg
+
+
 def camera_pose_at(az_deg: float, el_deg: float, geom: GeomParams) -> Pose:
     """Unified camera-pose accessor. Uses the calibrated extrinsic X when
     present (exact, roll included), else the manual model with a level-camera
     roll assumption."""
     if geom.extrinsic is not None:
-        if geom.az_harm is not None and any(geom.az_harm):
-            # Same harmonic model as calibration.az_encoder_corrected — core
-            # can't import it across the server layer, so the formula is
-            # mirrored here. 2 coeffs = first harmonic; 4 = first + second.
-            h = geom.az_harm
-            r = math.radians(az_deg)
-            az_deg = az_deg + h[0] * math.sin(r) + h[1] * math.cos(r)
-            if len(h) >= 4:
-                az_deg += h[2] * math.sin(2 * r) + h[3] * math.cos(2 * r)
-        if geom.el_scale is not None:
-            el_deg = el_deg * geom.el_scale
+        az_deg, el_deg = _calibrated_angles(az_deg, el_deg, geom)
         return compute_camera_pose_x(
             az_deg, el_deg, geom.extrinsic, geom.turntable_axis, geom.rocker,
         )
@@ -228,3 +237,37 @@ def camera_pose_at(az_deg: float, el_deg: float, geom: GeomParams) -> Pose:
         optical_axis_unit=p.optical_axis_unit,
         camera_quat=_level_camera_quat(p.camera_xyz_mm, p.look_at_xyz_mm),
     )
+
+
+def turntable_split_at(
+    az_deg: float, el_deg: float, geom: GeomParams,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split the camera pose at the turntable's stationary base.
+
+    `T_world<-camera = T_world<-base(az) · T_base<-camera(el)`: the first factor
+    is the azimuth spin alone (about the turntable axis), the second is the arm
+    at that elevation and does not depend on the azimuth. The base is the `az`
+    frame of the rig graph — it holds still while the platform (world) turns.
+    This is the shape of a COLMAP rig: `rig_from_world` per frame (the spin),
+    `sensor_from_rig` per sensor (one per elevation ring).
+
+    Returns the two 4x4 transforms `(T_world<-base, T_base<-camera)`, the
+    camera being the OpenCV frame (X right, Y down, Z forward).
+    """
+    if geom.extrinsic is not None:
+        az_c, el_c = _calibrated_angles(az_deg, el_deg, geom)
+        graph = build_rig_graph(az_c, el_c, geom.extrinsic,
+                                geom.turntable_axis, rocker=geom.rocker)
+        return graph.matrix(FRAME_AZ), graph.matrix(FRAME_CAMERA, FRAME_AZ)
+
+    # Manual model: the azimuth spins about the world origin, so the base is
+    # the world at az = 0 and the arm part is the pose there.
+    world_from_base = homogeneous(
+        quat_to_matrix((0.0, 0.0, math.sin(math.radians(az_deg) / 2),
+                        math.cos(math.radians(az_deg) / 2))),
+        (0.0, 0.0, 0.0),
+    )
+    at_zero = camera_pose_at(0.0, el_deg, geom)
+    quat = at_zero.camera_quat or (0.0, 0.0, 0.0, 1.0)
+    base_from_camera = homogeneous(quat_to_matrix(quat) @ RX180, at_zero.camera_xyz_mm)
+    return world_from_base, base_from_camera

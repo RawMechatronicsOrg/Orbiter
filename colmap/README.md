@@ -93,7 +93,7 @@ The wrapper executes eight steps, halting on the first error:
 | 2 | `colmap exhaustive_matcher`       | Pairwise match across all images.                      |
 | 3 | `sfm_priors_to_colmap.py --database` | Priors JSON -> COLMAP text model, image/frame ids synced to the database; also fills `pose_priors` and emits `rigs.txt`/`frames.txt` (COLMAP >= 3.13). |
 | 4 | `colmap point_triangulator`       | Uses the prior sparse as input, triangulates points.   |
-| 5 | `bundle_adjuster` + `point_triangulator` rounds | Refines the prior poses (they are off by millimetres, more at high elevation) until a round adds under 3% mean track length, max 8 rounds -> `sparse_refined/final`. `ORBITER_COLMAP_POSE_REFINE=none` skips it. |
+| 5 | `bundle_adjuster` + `point_triangulator` rounds | Refines the prior poses (they are off by millimetres, more at high elevation) until a round adds under 3% mean track length, max 8 rounds -> `sparse_refined/final`. `ORBITER_COLMAP_POSE_REFINE`: `rounds` (default, every pose on its own), `rig` (the turntable as a COLMAP rig: arm pose per ring first, then the frames; writes `rig_calibration.json` — see [`docs/COLMAP.md`](../docs/COLMAP.md#the-turntable-as-a-colmap-rig)), `none` (prior poses). `--sparse-only` stops here. |
 | 6 | `colmap image_undistorter`        | Sparse -> dense workspace, undistorted images. `ORBITER_COLMAP_DENSE_MAX_IMAGE_SIZE` caps the size. |
 | 7 | `colmap patch_match_stereo`       | Per-image depth maps (slow; benefits hugely from GPU). |
 | 8 | `colmap stereo_fusion`            | Depth maps -> single fused `.ply` point cloud.         |

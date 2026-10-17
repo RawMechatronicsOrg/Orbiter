@@ -32,9 +32,10 @@ RUN pip3 install --no-cache-dir 'opencv-python-headless>=4.9' 'numpy>=1.26' \
 # absolute path from inside the container.
 COPY run_colmap_session.sh /usr/local/bin/run_colmap_session.sh
 COPY sfm_priors_to_colmap.py /usr/local/bin/sfm_priors_to_colmap.py
+COPY rig_report.py /usr/local/bin/rig_report.py
 COPY masks /opt/orbiter/masks
 RUN chmod +x /usr/local/bin/run_colmap_session.sh \
- && chmod +x /usr/local/bin/sfm_priors_to_colmap.py \
+ && chmod +x /usr/local/bin/sfm_priors_to_colmap.py /usr/local/bin/rig_report.py \
  && printf '#!/usr/bin/env bash\nexec python3 /opt/orbiter/masks/generate_colmap_masks.py "$@"\n' \
         > /usr/local/bin/generate_colmap_masks \
  && chmod +x /usr/local/bin/generate_colmap_masks

@@ -40,6 +40,34 @@ With ``--database`` (after ``feature_extractor``), image/frame IDs and names
 are taken from the COLMAP SQLite database. Images missing from the database
 are dropped. ``rigs.txt`` and ``frames.txt`` are emitted for COLMAP 4.
 
+With ``--rig`` (needs ``--database`` and the priors' ``rig`` block), the
+turntable becomes a COLMAP rig instead of one free pose per photo:
+
+  * each elevation ring is one sensor with its own camera (same intrinsics):
+    the arm holds one pose through a ring;
+  * the reference sensor is ring 0. COLMAP's bundle adjuster freezes every
+    sensor of a rig whose reference sensor has no images in the problem, so
+    the rig frame cannot be the lens-less turntable base itself. It is the
+    ring-0 camera instead, which spins with the base: ``rig_from_world`` is
+    ``ring0_from_base · base_from_world`` (still the azimuth spin alone) and
+    each other ring's ``sensor_from_rig`` is ``ring_from_base · ring0_from_base⁻¹``;
+  * each photo is one frame.
+
+The priors carry the poses in the base frame (``rig.sensors[]`` =
+``ring_from_base``, ``images[].rig_from_world`` = ``base_from_world``); the
+conversion to the ring-0 frame happens here.
+
+The database gets the same layout (one camera per ring, the rig sensors,
+frame data bound to the ring cameras), so ``point_triangulator`` and
+``bundle_adjuster`` see one consistent rig. Running it again re-applies it;
+running without ``--rig`` puts the database back on one camera.
+
+Every ring camera carries the same intrinsics, but COLMAP refines each
+sensor's camera on its own, where focal length trades against the arm's
+distance. So the intrinsics are refined first on the single-camera model and
+handed in with ``--intrinsics-from`` (a text model whose camera 1 replaces the
+priors' intrinsics), and the rig stages hold them.
+
 Stdlib-only (json, sys, pathlib, math, sqlite3, argparse).
 """
 
@@ -70,12 +98,43 @@ _CAMERA_MODELS = {
 }
 
 
+# COLMAP's SensorType::CAMERA as the database stores it.
+_SENSOR_CAMERA = 0
+
+
 @dataclass(frozen=True)
 class _FrameBinding:
     frame_id: int
     rig_id: int
     sensor_id: int
     data_id: int
+
+
+@dataclass(frozen=True)
+class _RigLayout:
+    """The turntable rig: ring ``r`` uses camera ``1 + r``; ring 0 (camera 1)
+    is the reference sensor."""
+
+    ring_from_base: tuple[tuple[float, ...], ...]   # arm pose per ring, base frame
+
+    @property
+    def rings(self) -> int:
+        return len(self.ring_from_base)
+
+    def ring_camera(self, ring: int) -> int:
+        return 1 + ring
+
+    @property
+    def ref_camera(self) -> int:
+        return self.ring_camera(0)
+
+    def sensor_from_rig(self, ring: int) -> tuple[float, ...]:
+        """Ring pose relative to the ring-0 camera (identity for ring 0)."""
+        return _compose(self.ring_from_base[ring], _inverse(self.ring_from_base[0]))
+
+    def rig_from_world(self, base_from_world: tuple[float, ...]) -> tuple[float, ...]:
+        """The frame pose: the ring-0 camera at this azimuth."""
+        return _compose(self.ring_from_base[0], base_from_world)
 
 
 def _die(msg: str, code: int = 1) -> None:
@@ -137,6 +196,46 @@ def _read_pose(img: dict) -> tuple[float, float, float, float, float, float, flo
     except (TypeError, ValueError) as e:
         _die(f"image entry has non-numeric value: {e}")
     return _normalize_quat(qw, qx, qy, qz) + (tx, ty, tz)
+
+
+def _rotate(q: tuple[float, ...], v: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Rotate ``v`` by the unit Hamilton quaternion ``q = (w, x, y, z)``."""
+    w, x, y, z = q[:4]
+    # t = 2 q_vec × v;  v' = v + w t + q_vec × t
+    tx = 2 * (y * v[2] - z * v[1])
+    ty = 2 * (z * v[0] - x * v[2])
+    tz = 2 * (x * v[1] - y * v[0])
+    return (
+        v[0] + w * tx + (y * tz - z * ty),
+        v[1] + w * ty + (z * tx - x * tz),
+        v[2] + w * tz + (x * ty - y * tx),
+    )
+
+
+def _compose(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, ...]:
+    """``a ∘ b`` for poses ``(qw, qx, qy, qz, tx, ty, tz)``: apply ``b``, then
+    ``a`` — e.g. ``cam_from_world = sensor_from_rig ∘ rig_from_world``."""
+    aw, ax, ay, az = a[:4]
+    bw, bx, by, bz = b[:4]
+    q = (
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    )
+    rt = _rotate(a, b[4:7])
+    return _normalize_quat(*q) + (rt[0] + a[4], rt[1] + a[5], rt[2] + a[6])
+
+
+def _inverse(p: tuple[float, ...]) -> tuple[float, ...]:
+    """``p⁻¹`` for a pose ``(qw, qx, qy, qz, tx, ty, tz)``."""
+    qc = (p[0], -p[1], -p[2], -p[3])
+    t = _rotate(qc, p[4:7])
+    return qc + (-t[0], -t[1], -t[2])
+
+
+def _pose_text(pose: tuple[float, ...]) -> str:
+    return " ".join(f"{v:.10g}" for v in pose)
 
 
 def _image_lines(image_id: int, name: str, pose: tuple[float, ...], camera_id: int) -> list[str]:
@@ -274,7 +373,155 @@ def _write_db_pose_priors(db_path: Path, kept: list) -> int:
         conn.close()
 
 
-def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None) -> None:
+def _rig_layout(priors: dict, images: list[dict]) -> _RigLayout:
+    """The priors' ``rig`` block as camera ids + per-ring arm poses; every image
+    must name its ring and carry its ``rig_from_world``."""
+    rig = priors.get("rig")
+    if not isinstance(rig, dict) or not rig.get("sensors"):
+        _die("--rig needs a 'rig' block in the priors — re-export them from the server")
+    sensors = sorted(rig["sensors"], key=lambda s: int(s["ring"]))
+    if [int(s["ring"]) for s in sensors] != list(range(len(sensors))):
+        _die("rig sensors must be rings 0..N-1")
+    for img in images:
+        if "ring" not in img or not isinstance(img.get("rig_from_world"), dict):
+            _die(f"image {img.get('file')!r} has no ring / rig_from_world — re-export the priors")
+    return _RigLayout(ring_from_base=tuple(_read_pose(s) for s in sensors))
+
+
+def _database_has_rig_sensors(db_path: Path) -> bool:
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute("SELECT COUNT(*) FROM rig_sensors").fetchone()[0] > 0
+    finally:
+        conn.close()
+
+
+def _camera_template(conn: sqlite3.Connection, params: list[float] | None) -> tuple:
+    """The first camera row, with its params replaced when given."""
+    row = conn.execute(
+        "SELECT model, width, height, params, prior_focal_length "
+        "FROM cameras ORDER BY camera_id LIMIT 1"
+    ).fetchone()
+    if row is None:
+        _die("database has no cameras row — run feature_extractor first")
+    if params is not None:
+        row = (row[0], row[1], row[2], struct.pack(f"<{len(params)}d", *params), row[4])
+    return row
+
+
+def _write_db_single_camera(db_path: Path, params: list[float] | None) -> None:
+    """Undo ``--rig``: every image on camera 1 again, one single-sensor rig.
+    No-op on a database that already has that layout (bar ``params``)."""
+    conn = sqlite3.connect(db_path)
+    try:
+        template = _camera_template(conn, params)
+        conn.execute("INSERT OR REPLACE INTO cameras "
+                     "(camera_id, model, width, height, params, prior_focal_length) "
+                     "VALUES (1, ?, ?, ?, ?, ?)", template)
+        conn.execute("UPDATE images SET camera_id = 1")
+        conn.execute("UPDATE frame_data SET sensor_id = 1 WHERE sensor_type = ?", (_SENSOR_CAMERA,))
+        conn.execute("UPDATE pose_priors SET corr_sensor_id = 1 WHERE corr_sensor_type = ?",
+                     (_SENSOR_CAMERA,))
+        conn.execute("DELETE FROM cameras WHERE camera_id > 1")
+        rig_id = int(conn.execute("SELECT MIN(rig_id) FROM rigs").fetchone()[0])
+        conn.execute("UPDATE frames SET rig_id = ?", (rig_id,))
+        conn.execute("DELETE FROM rigs WHERE rig_id != ?", (rig_id,))
+        conn.execute("DELETE FROM rig_sensors")
+        conn.execute("UPDATE rigs SET ref_sensor_id = 1, ref_sensor_type = ? WHERE rig_id = ?",
+                     (_SENSOR_CAMERA, rig_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _model_intrinsics(model_dir: Path, intrinsics: dict) -> list[float]:
+    """Camera 1's params from a COLMAP text model (``cameras.txt``), which
+    must use the priors' camera model; returned in the priors' key order."""
+    path = model_dir / "cameras.txt"
+    if not path.is_file():
+        _die(f"no cameras.txt in {model_dir} — export the model with model_converter --output_type TXT")
+    colmap_name, keys = _CAMERA_MODELS[intrinsics.get("model", "PINHOLE")]
+    for line in path.read_text(encoding="utf-8").splitlines():
+        f = line.split()
+        if not f or line.startswith("#") or f[0] != "1":
+            continue
+        if f[1] != colmap_name:
+            _die(f"{path}: camera 1 is {f[1]}, the priors say {colmap_name}")
+        params = [float(v) for v in f[4:]]
+        if len(params) != len(keys):
+            _die(f"{path}: {len(params)} params for {colmap_name}, expected {len(keys)}")
+        return params
+    _die(f"{path} has no camera 1")
+
+
+def _write_db_rig(db_path: Path, layout: _RigLayout, image_ring: dict[int, int],
+                  params: list[float] | None = None) -> int:
+    """Re-shape the database into the turntable rig: one camera per ring (all
+    with the same intrinsics), one rig whose reference sensor is ring 0, every
+    frame bound to its image's ring camera. Idempotent. Returns the rig id."""
+    conn = sqlite3.connect(db_path)
+    try:
+        template = _camera_template(conn, params)
+        for camera_id in range(1, layout.rings + 1):
+            conn.execute(
+                "INSERT OR REPLACE INTO cameras "
+                "(camera_id, model, width, height, params, prior_focal_length) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (camera_id, *template),
+            )
+        for image_id, ring in image_ring.items():
+            conn.execute("UPDATE images SET camera_id = ? WHERE image_id = ?",
+                         (layout.ring_camera(ring), image_id))
+            conn.execute(
+                "UPDATE frame_data SET sensor_id = ? "
+                "WHERE data_id = ? AND sensor_type = ?",
+                (layout.ring_camera(ring), image_id, _SENSOR_CAMERA),
+            )
+            conn.execute(
+                "UPDATE pose_priors SET corr_sensor_id = ? "
+                "WHERE corr_data_id = ? AND corr_sensor_type = ?",
+                (layout.ring_camera(ring), image_id, _SENSOR_CAMERA),
+            )
+        conn.execute("DELETE FROM cameras WHERE camera_id > ?", (layout.rings,))
+
+        rig_id = int(conn.execute("SELECT MIN(rig_id) FROM rigs").fetchone()[0])
+        conn.execute("UPDATE frames SET rig_id = ?", (rig_id,))
+        conn.execute("DELETE FROM rigs WHERE rig_id != ?", (rig_id,))
+        conn.execute("DELETE FROM rig_sensors")
+        conn.execute("UPDATE rigs SET ref_sensor_id = ?, ref_sensor_type = ? WHERE rig_id = ?",
+                     (layout.ref_camera, _SENSOR_CAMERA, rig_id))
+        for ring in range(1, layout.rings):
+            # sensor_from_rig blob: qw qx qy qz tx ty tz, little-endian doubles
+            # (what rig_configurator writes for its [qw, qx, qy, qz] input).
+            conn.execute(
+                "INSERT INTO rig_sensors (rig_id, sensor_id, sensor_type, sensor_from_rig) "
+                "VALUES (?, ?, ?, ?)",
+                (rig_id, layout.ring_camera(ring), _SENSOR_CAMERA,
+                 struct.pack("<7d", *layout.sensor_from_rig(ring))),
+            )
+        conn.commit()
+        return rig_id
+    finally:
+        conn.close()
+
+
+def _write_rig_rigs_txt(path: Path, rig_id: int, layout: _RigLayout) -> None:
+    sensors = " ".join(
+        f"CAMERA {layout.ring_camera(ring)} 1 {_pose_text(layout.sensor_from_rig(ring))}"
+        for ring in range(1, layout.rings)
+    )
+    with path.open("w", encoding="utf-8") as fh:
+        fh.write(
+            "# Rig list with one line of data per rig:\n"
+            "#   RIG_ID, NUM_SENSORS, REF_SENSOR_TYPE, REF_SENSOR_ID, "
+            "SENSORS[] as (SENSOR_TYPE, SENSOR_ID, HAS_POSE, [QW, QX, QY, QZ, TX, TY, TZ])\n"
+            "# Number of rigs: 1 (turntable; one sensor per elevation ring, ring 0 the reference)\n"
+        )
+        fh.write(f"{rig_id} {layout.rings} CAMERA {layout.ref_camera} {sensors}\n".rstrip() + "\n")
+
+
+def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None,
+            rig: bool = False, intrinsics_from: Path | None = None) -> None:
     if not priors_path.is_file():
         _die(f"priors file not found: {priors_path}")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -294,6 +541,14 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None)
     if not isinstance(images, list) or not images:
         _die("'images' missing or empty")
 
+    # Intrinsics refined elsewhere (a single-camera adjustment) replace the
+    # priors' in the text model and the database cameras.
+    model_params: list[float] | None = None
+    if intrinsics_from is not None:
+        model_params = _model_intrinsics(intrinsics_from, intrinsics)
+        _colmap_name, keys = _CAMERA_MODELS[intrinsics.get("model", "PINHOLE")]
+        intrinsics = {**intrinsics, **dict(zip(keys, model_params))}
+
     camera_id = 1
     name_to_image_id: dict[str, int] | None = None
     image_to_frame: dict[int, _FrameBinding] | None = None
@@ -301,7 +556,17 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None)
     ref_sensor_id = 1
     dropped = 0
 
+    layout: _RigLayout | None = None
+    if rig:
+        if database_path is None:
+            _die("--rig needs --database")
+        layout = _rig_layout(priors, images)
+
     if database_path is not None:
+        if layout is None and (model_params is not None
+                               or _database_has_rig_sensors(database_path)):
+            # Back to one camera (undoing an earlier --rig), with the new params.
+            _write_db_single_camera(database_path, model_params)
         name_to_image_id, image_to_frame, rig_id, camera_id = _load_database_bindings(database_path)
 
     cameras_txt = out_dir / "cameras.txt"
@@ -310,17 +575,17 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None)
     rigs_txt = out_dir / "rigs.txt"
     frames_txt = out_dir / "frames.txt"
 
-    header_cameras = [
-        "# Camera list with one line of data per camera:",
-        "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]",
-        "# Number of cameras: 1",
-    ]
+    camera_ids = [camera_id] if layout is None else list(range(1, layout.rings + 1))
     with cameras_txt.open("w", encoding="utf-8") as fh:
-        for line in header_cameras:
-            fh.write(line + "\n")
-        fh.write(_camera_line(camera_id, intrinsics) + "\n")
+        fh.write("# Camera list with one line of data per camera:\n"
+                 "#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n"
+                 f"# Number of cameras: {len(camera_ids)}\n")
+        for cam in camera_ids:
+            fh.write(_camera_line(cam, intrinsics) + "\n")
 
-    kept: list[tuple[int, str, tuple[float, ...], _FrameBinding | None]] = []
+    # (image_id, name, cam_from_world, frame binding, camera id, rig_from_world)
+    kept: list[tuple[int, str, tuple[float, ...], _FrameBinding | None, int,
+                     tuple[float, ...] | None]] = []
     if database_path is not None:
         assert name_to_image_id is not None and image_to_frame is not None
         for img in images:
@@ -332,7 +597,17 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None)
             binding = image_to_frame.get(image_id)
             if binding is None:
                 _die(f"database has image {name!r} (id={image_id}) but no frame_data binding")
-            kept.append((image_id, name, _read_pose(img), binding))
+            if layout is None:
+                kept.append((image_id, name, _read_pose(img), binding, camera_id, None))
+                continue
+            ring = int(img["ring"])
+            rig_from_world = layout.rig_from_world(_read_pose(img["rig_from_world"]))
+            cam = layout.ring_camera(ring)
+            kept.append((
+                image_id, name, _compose(layout.sensor_from_rig(ring), rig_from_world),
+                _FrameBinding(binding.frame_id, binding.rig_id, cam, image_id),
+                cam, rig_from_world,
+            ))
         kept.sort(key=lambda row: row[0])
         if not kept:
             _die("no priors images matched the database — check photos/ materialization")
@@ -340,7 +615,7 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None)
     else:
         for idx, img in enumerate(images, start=1):
             name = _colmap_image_name(str(img["file"]))
-            kept.append((idx, name, _read_pose(img), None))
+            kept.append((idx, name, _read_pose(img), None, camera_id, None))
 
     header_images = [
         "# Image list with two lines of data per image:",
@@ -351,19 +626,29 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None)
     with images_txt.open("w", encoding="utf-8") as fh:
         for line in header_images:
             fh.write(line + "\n")
-        for image_id, name, pose, _binding in kept:
-            for line in _image_lines(image_id, name, pose, camera_id):
+        for image_id, name, pose, _binding, cam, _rfw in kept:
+            for line in _image_lines(image_id, name, pose, cam):
                 fh.write(line + "\n")
 
     if database_path is not None:
-        frame_rows = [
-            (binding, pose)
-            for _image_id, _name, pose, binding in kept
-            if binding is not None
-        ]
-        _write_rigs_txt(rigs_txt, rig_id, ref_sensor_id)
+        if layout is None:
+            frame_rows = [(binding, pose) for _i, _n, pose, binding, _c, _r in kept
+                          if binding is not None]
+            _write_rigs_txt(rigs_txt, rig_id, ref_sensor_id)
+        else:
+            rig_id = _write_db_rig(
+                database_path, layout,
+                {image_id: cam - 1 for image_id, _n, _p, _b, cam, _r in kept},
+                model_params,
+            )
+            frame_rows = [
+                (_FrameBinding(binding.frame_id, rig_id, binding.sensor_id, binding.data_id), rfw)
+                for _i, _n, _p, binding, _c, rfw in kept
+                if binding is not None and rfw is not None
+            ]
+            _write_rig_rigs_txt(rigs_txt, rig_id, layout)
         _write_frames_txt(frames_txt, frame_rows)
-        n_pp = _write_db_pose_priors(database_path, kept)
+        n_pp = _write_db_pose_priors(database_path, [(i, n, p, b) for i, n, p, b, _c, _r in kept])
 
     with points3d_txt.open("w", encoding="utf-8") as fh:
         fh.write(
@@ -380,6 +665,9 @@ def convert(priors_path: Path, out_dir: Path, database_path: Path | None = None)
         print(f"wrote {frames_txt}")
         print(f"synced {len(kept)} priors to database, dropped {dropped} (not in database)")
         print(f"populated {n_pp} pose_priors rows (CARTESIAN centres)")
+        if layout is not None:
+            print(f"turntable rig: {layout.rings} ring cameras (1..{layout.rings}), "
+                  f"reference ring 0 = camera {layout.ref_camera}")
 
 
 def extractor_flags(priors_path: Path) -> str:
@@ -424,6 +712,20 @@ def main(argv: list[str] | None = None) -> int:
         help="COLMAP database.db — align image/frame IDs after feature_extractor",
     )
     parser.add_argument(
+        "--rig",
+        action="store_true",
+        help="model the turntable as a rig: one sensor per elevation ring, ring 0 "
+             "the reference, one frame per photo (needs --database and the "
+             "priors' 'rig' block)",
+    )
+    parser.add_argument(
+        "--intrinsics-from",
+        type=Path,
+        default=None,
+        help="COLMAP text model whose camera 1 replaces the priors' intrinsics "
+             "(e.g. one refined on a single-camera model before --rig)",
+    )
+    parser.add_argument(
         "--emit-extractor-flags",
         action="store_true",
         help="print feature_extractor camera-model flags for the priors and "
@@ -435,7 +737,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.output_dir is None:
         parser.error("output_dir is required unless --emit-extractor-flags")
-    convert(args.input_json, args.output_dir, args.database)
+    convert(args.input_json, args.output_dir, args.database, rig=args.rig,
+            intrinsics_from=args.intrinsics_from)
     return 0
 
 

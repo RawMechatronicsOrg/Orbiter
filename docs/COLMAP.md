@@ -53,11 +53,25 @@ From the UI: **Library → session → Export → SfM priors** writes
   "images": [
     {
       "file": "photos/001_az000_el+15.jpg",
-      "qw":  0.707, "qx": 0, "qy": 0.707, "qz": 0,
-      "tx":   220, "ty": 0,  "tz":  45
+      "qw":  0.707, "qx": 0, "qy": 0.707, "qz": 0,   // cam_from_world as captured
+      "tx":   220, "ty": 0,  "tz":  45,
+      "az_deg": 0.12, "el_deg": 14.90,               // encoder angles at the shot
+      "ring": 2,                                     // index into rig.sensors
+      "rig_from_world": { "qw": 1, "qx": 0, "qy": 0, "qz": 0,   // base_from_world:
+                          "tx": 0, "ty": 0, "tz": 0 }            // the azimuth spin
     }
     /* ... */
   ],
+  "rig": {                           // the turntable as a COLMAP rig
+    "frame": "turntable base: the stationary az frame of geom/rig.py",
+    "sensors": [                     // one per elevation ring, cam_from_base
+      { "ring": 0, "el_deg": 0.0, "el_measured_deg": 0.09, "images": 45,
+        "qw": 0.43, "qx": -0.54, "qy": 0.57, "qz": 0.45,
+        "tx": 10.8, "ty": 29.9, "tz": 210.6 }
+      /* ... */
+    ],
+    "split_check": { "max_position_mm": 0.28, "max_rotation_deg": 0.07 }
+  },
   "turntable": {                     // present once the rig is calibrated
     "axis_xy_mm": [1.8, 0.0],
     "board": { "rvec": [/*…*/], "t": [/*…*/],
@@ -70,6 +84,72 @@ Quaternions are **Hamilton** convention (w, x, y, z). Translations are in
 **millimetres** in the world frame defined in
 [`ARCHITECTURE.md`](ARCHITECTURE.md). The transform takes world points
 into camera space (COLMAP's convention).
+
+The `rig` block splits every pose at the turntable's stationary base:
+`cam_from_world = sensor(ring) · rig_from_world(photo)`. The base factor is
+the azimuth spin alone (about the turntable axis), the sensor factor the arm
+at that ring's elevation — the arm holds one pose through a ring. Rings come
+from the scan plan (`planned_el_deg`), or the measured elevation to the
+nearest degree for manual shots; a ring's arm pose is taken at its median
+measured elevation, which is why `split_check` (factored poses against the
+captured ones) is a fraction of a millimetre rather than zero. A large
+`split_check` means the calibration changed since the scan: the factored
+poses then describe today's chain.
+
+## The turntable as a COLMAP rig
+
+COLMAP models a rig as sensors with fixed poses relative to each other, and
+frames that pose the whole rig at once ([concepts](https://colmap.github.io/concepts.html)).
+The turntable fits that shape: every photo of a ring is taken with the arm in
+one pose, only the table turns. So `run_colmap_session.sh` with
+`ORBITER_COLMAP_POSE_REFINE=rig` builds the reconstruction as one rig —
+each ring a sensor with its own copy of the camera, each photo a frame — and
+refines in two stages:
+
+1. **Arm** — the frames are held at their priors and only the ring poses
+   move: 10 poses, each supported by every photo on its ring, instead of 361
+   independent ones. The elevation error is systematic per ring (2–3 mm at
+   0–22°, 13 mm / 1.9° at 75° on the 2026-10-17 bench), so this is where it is
+   solved. `rig_report.py` writes `colmap/rig_calibration.json`: per ring, the
+   arm's camera centre and orientation against what the rig model predicted —
+   the EL compliance curve, measured from the photos.
+2. **Frames** — the arm is held and the frames and intrinsics are freed, for
+   what is left per photo (azimuth stop error, encoder noise).
+
+Ring 0 is the rig's reference sensor. COLMAP's bundle adjuster freezes every
+sensor of a rig whose reference sensor has no images in the problem, so the
+reference cannot be the lens-less base itself; the rig frame is the ring-0
+camera instead, which turns with the table. Ring 0 therefore keeps its prior
+pose in the arm stage, the other rings are measured relative to it, and the
+frames stage corrects ring 0's photos.
+
+Each sensor is its own COLMAP camera, and COLMAP refines each camera on its
+own, so the intrinsics are refined first on the single-camera model (two
+rounds) and held through the rig stages: refined per ring, focal length
+trades against the arm's distance (fy spread over 2726–3043 for one phone).
+
+The default (`rounds`) refines every photo's pose on its own; `none` keeps
+the prior poses. `--sparse-only` stops after the refinement so the model can be
+checked before the hours of dense reconstruction.
+
+**Status (2026-10-18, joystick scan, sparse model only):**
+
+| Refinement | Mean track | Reprojection | Table plane RMS |
+|---|---|---|---|
+| `rounds` | 7.8 | 1.27 px | 2.26 mm |
+| `rig`, intrinsics refined per ring (overfits) | 11.3 | 1.03 px | 1.55 mm |
+| `rig`, ChArUco intrinsics held | 6.4 | 1.31 px | 2.44 mm |
+| `rig`, shared refined intrinsics (current) | 8.3 | 1.27 px | 2.24 mm |
+
+The rig matches `rounds` on quality. Its arm curve (`rig_calibration.json`)
+shows the expected trend — the camera sits higher and farther out than the
+model at high elevation, ~20 mm at 75° — but is not trustworthy yet: the
+rings moved 5–7 mm between rounds, and ring 1 came out level with ring 0.
+Two causes stand out. The static room, seen behind the table, gives false
+tracks (they land on the rotation axis as a vertical "column"); the masks
+(`colmap/masks --method geometric`) remove it. And ring 0, the reference, is
+the noisiest ring (low elevation, mostly room in view) while being held at
+its prior; a mid-elevation reference ring would anchor the frames better.
 
 Once the rig has been ChArUco-calibrated, the exporter embeds the solved
 intrinsics (rotated to match the stored-pixel orientation) instead of the

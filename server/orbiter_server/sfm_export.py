@@ -40,6 +40,7 @@ from scipy.spatial.transform import Rotation
 
 import storage
 from config import settings
+from geom.pose import GeomParams, MountTransform, turntable_split_at
 from models import Manifest
 
 
@@ -311,11 +312,113 @@ def _world_to_camera_quat_t(
     return (qw, qx, qy, qz), (float(t_w2c[0]), float(t_w2c[1]), float(t_w2c[2]))
 
 
+def _geom_params_from_state(state: dict) -> GeomParams:
+    """The pose chain the scan loop builds (`scan_task._geom_params`), read
+    from the persisted state instead of the live model."""
+    harm = state.get("az_encoder_correction")
+    return GeomParams(
+        extrinsic=MountTransform.from_dict(state.get("calib_extrinsic")),
+        arm_radius=max(float(state.get("arm_radius_mm") or 0.0), 1.0),
+        camera_offset=float(state.get("camera_offset_mm") or 0.0),
+        camera_tilt=0.0,
+        camera_pan=float(state.get("camera_pan_deg") or 0.0),
+        turntable_axis=tuple(state["turntable_axis"]) if state.get("turntable_axis") else None,
+        rocker=MountTransform.from_dict(state.get("rocker_correction")),
+        az_harm=tuple(harm) if settings.az_harmonic_enabled and harm else None,
+        el_scale=state.get("el_encoder_scale"),
+    )
+
+
+def _colmap_pose(a_from_b: np.ndarray) -> dict:
+    """A 4x4 transform taking points in frame b into frame a, as COLMAP's
+    `{qw, qx, qy, qz, tx, ty, tz}` (Hamilton, scalar first, mm)."""
+    x, y, z, w = Rotation.from_matrix(a_from_b[:3, :3]).as_quat()
+    tx, ty, tz = a_from_b[:3, 3]
+    return {"qw": float(w), "qx": float(x), "qy": float(y), "qz": float(z),
+            "tx": float(tx), "ty": float(ty), "tz": float(tz)}
+
+
+def _ring_key(cap) -> float:
+    """The elevation ring a capture belongs to: its planned elevation for a
+    machine scan (the arm holds still through a ring), else the measured one
+    to the nearest degree."""
+    if cap.planned_el_deg is not None:
+        return round(float(cap.planned_el_deg), 3)
+    return float(round(cap.el_deg))
+
+
+def build_rig(captures: list, geom: GeomParams) -> tuple[dict, list[dict]]:
+    """The turntable as a COLMAP rig, from the same pose chain as the priors.
+
+    The rig frame is the turntable's stationary base; each elevation ring is
+    one sensor (the arm holds one pose through a ring) and each photo is one
+    frame whose `rig_from_world` is the azimuth spin alone. The camera pose
+    is then `sensor_from_rig · rig_from_world`, so a bundle adjustment that
+    holds the frames and refines the sensors solves for where the arm really
+    was on each ring — one pose per ring, supported by every photo on it.
+
+    Returns the `rig` block and, per capture in order, the image fields
+    (`ring`, `rig_from_world`). `split_check` compares the factored poses with
+    the poses stored at capture: a large error means the calibration changed
+    since the scan, and the factored poses describe today's chain.
+    """
+    rings: dict[float, list] = {}
+    for cap in captures:
+        rings.setdefault(_ring_key(cap), []).append(cap)
+    ring_keys = sorted(rings)
+
+    sensors: list[dict] = []
+    sensor_from_base: dict[float, np.ndarray] = {}
+    for idx, key in enumerate(ring_keys):
+        el = float(np.median([c.el_deg for c in rings[key]]))
+        _world_from_base, base_from_cam = turntable_split_at(0.0, el, geom)
+        sensor_from_base[key] = np.linalg.inv(base_from_cam)
+        sensors.append({
+            "ring": idx,
+            "el_deg": key,
+            "el_measured_deg": el,
+            "images": len(rings[key]),
+            **_colmap_pose(sensor_from_base[key]),
+        })
+
+    per_image: list[dict] = []
+    pos_err: list[float] = []
+    rot_err: list[float] = []
+    for cap in captures:
+        key = _ring_key(cap)
+        world_from_base, _base_from_cam = turntable_split_at(cap.az_deg, cap.el_deg, geom)
+        base_from_world = np.linalg.inv(world_from_base)
+        per_image.append({
+            "ring": ring_keys.index(key),
+            "rig_from_world": _colmap_pose(base_from_world),
+        })
+        cam_from_world = sensor_from_base[key] @ base_from_world
+        xyz = (cap.camera_xyz_mm.x, cap.camera_xyz_mm.y, cap.camera_xyz_mm.z)
+        stored_cam_from_world = (_three_object_quat_to_world_R(list(cap.camera_quat)).T
+                if cap.camera_quat is not None else np.eye(3))
+        centre = -cam_from_world[:3, :3].T @ cam_from_world[:3, 3]
+        pos_err.append(float(np.linalg.norm(centre - np.asarray(xyz, dtype=float))))
+        rot_err.append(float(np.degrees(
+            Rotation.from_matrix(cam_from_world[:3, :3] @ stored_cam_from_world.T).magnitude())))
+
+    rig = {
+        "frame": "turntable base: the stationary az frame of geom/rig.py",
+        "sensors": sensors,
+        "split_check": {
+            "max_position_mm": max(pos_err, default=0.0),
+            "max_rotation_deg": max(rot_err, default=0.0),
+        },
+    }
+    return rig, per_image
+
+
 def build_sfm_priors(scan_id: str) -> dict:
     """Build the priors JSON for a stored scan, without writing it."""
     manifest = storage.read_manifest(scan_id)
+    from camera_adapter import photo_basename
 
     images: list[dict] = []
+    stored: list = []
     for cap in manifest.captures:
         try:
             storage.capture_path(cap.capture_id, "full")
@@ -327,21 +430,27 @@ def build_sfm_priors(scan_id: str) -> dict:
         )
         # File name relative to the scan ZIP / archive — the same scheme
         # storage.build_scan_archive uses.
-        from camera_adapter import photo_basename
-
         file_name = f"photos/{photo_basename(cap.index, cap.az_deg, cap.el_deg)}"
 
         images.append({
             "file": file_name,
             "qw": qw, "qx": qx, "qy": qy, "qz": qz,
             "tx": tx, "ty": ty, "tz": tz,
+            "az_deg": float(cap.az_deg),
+            "el_deg": float(cap.el_deg),
         })
+        stored.append(cap)
 
     payload = {
         "schema": _SCHEMA,
         "camera_intrinsics": build_camera_intrinsics(manifest),
         "images": images,
     }
+    if stored:
+        rig, per_image = build_rig(stored, _geom_params_from_state(_load_calibration_state()))
+        for img, extra in zip(images, per_image):
+            img.update(extra)
+        payload["rig"] = rig
     turntable = build_turntable_info()
     if turntable is not None:
         payload["turntable"] = turntable
