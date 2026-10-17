@@ -193,6 +193,8 @@ static void start_http_server(void)
      * buffers) overflowed 4 KB — a stack overflow on every UI poll.
      */
     config.stack_size = 8192;
+    /* Keep the /ws/log client table in step with the sockets httpd closes. */
+    config.close_fn = log_bus_on_close;
 
     /*
      * UI polls /state every 250 ms and browsers (Firefox/Chrome) tend to

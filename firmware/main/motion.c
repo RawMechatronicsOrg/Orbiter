@@ -66,7 +66,17 @@ static const char *TAG = "motion";
 #define CL_KP_AZ            130.0f  /* AZ gain: Hz of step rate per ° of error */
 #define CL_KP_EL            70.0f   /* EL gain                                 */
 #define CL_HARD_CAP_MS      60000u  /* ceiling when caller passes timeout_ms=0 */
-#define CL_HZ_OVERRIDE_MAX  5000u   /* hard ceiling for a server-supplied per-move
+/*
+ * Time-optimal profile for a calibrated axis: accelerate at MOVE_ACCEL_*,
+ * cruise at the cap, and brake along v = sqrt(2·a·err) so the axis arrives at
+ * full braking instead of crawling the last degrees. The proportional law
+ * approached exponentially — time constant steps_per_deg / Kp ≈ 0.5 s, so an
+ * 8° scan step spent ~2 s on its tail. Needs steps/deg, hence calibration;
+ * an uncalibrated axis keeps the P law.
+ */
+#define MOVE_ACCEL_DPS2_AZ  400.0f  /* table: light, rigid                    */
+#define MOVE_ACCEL_DPS2_EL  250.0f  /* arm + phone: gentler, less ringing     */
+#define CL_HZ_OVERRIDE_MAX  STEPPER_MAX_STEP_HZ   /* hard ceiling for a server-supplied per-move
                                        speed cap — sanity clamp on az_hz_max /
                                        el_hz_max so a stray value can't command an
                                        absurd step rate (the UI clamps tighter). */
@@ -501,6 +511,10 @@ typedef struct {
     bool          running;    /* stepper currently spinning       */
     stepper_dir_t dir;        /* current spin direction           */
     int           in_tol;     /* consecutive in-tolerance ticks   */
+    float         spd;        /* calibrated steps/deg; 0 = P law  */
+    float         accel_dps2; /* profile acceleration             */
+    float         cur_f;      /* cur_hz before rounding           */
+    int64_t       last_us;    /* previous tick, for dt            */
 } axis_loop_t;
 
 /*
@@ -549,11 +563,34 @@ static esp_err_t cl_tick_axis(axis_loop_t *a, stepper_axis_t sax, float current_
             stepper_stop(sax);
             a->running = false;
             a->cur_hz  = 0;
+            a->cur_f   = 0.0f;
         }
         if (++a->in_tol >= CL_IN_TOL_TICKS) a->settled = true;
         return ESP_OK;
     }
     a->in_tol = 0;
+
+    if (a->spd > 0.0f) {
+        /* Time-optimal: brake along sqrt(2·a·err), accelerate at a. Aim the
+         * braking curve at the middle of the tolerance band so the last tick
+         * lands inside it rather than on its edge. */
+        int64_t now = esp_timer_get_time();
+        float dt = a->last_us ? (float)(now - a->last_us) / 1e6f : (float)CL_TICK_MS / 1000.0f;
+        if (dt > 0.05f) dt = 0.05f;
+        a->last_us = now;
+
+        float brake = aerr - 0.5f * CL_TOL_DEG;
+        float v_dps = sqrtf(2.0f * a->accel_dps2 * (brake > 0.0f ? brake : 0.0f));
+        float want_f = v_dps * a->spd;
+        if (want_f > (float)a->hz_max) want_f = (float)a->hz_max;
+        if (want_f < (float)CL_HZ_MIN) want_f = (float)CL_HZ_MIN;
+
+        float step_up = a->accel_dps2 * a->spd * dt;
+        a->cur_f = (a->cur_f + step_up < want_f) ? a->cur_f + step_up : want_f;
+        if (a->cur_f < (float)CL_HZ_MIN) a->cur_f = (float)CL_HZ_MIN;
+        a->cur_hz = (uint32_t)a->cur_f;
+        goto drive;
+    }
 
     /* Proportional law: error → desired step rate, clamped per axis. */
     uint32_t want = (uint32_t)(a->kp * aerr);
@@ -572,6 +609,7 @@ static esp_err_t cl_tick_axis(axis_loop_t *a, stepper_axis_t sax, float current_
     else                                a->cur_hz  = want;         /* decel: on plan */
     if (a->cur_hz < CL_HZ_MIN) a->cur_hz = CL_HZ_MIN;
 
+drive:;
     stepper_dir_t dir = dir_toward(sax, err);
 
     if (!a->running || dir != a->dir) {
@@ -615,13 +653,20 @@ esp_err_t motion_move(float az_deg, float el_deg,
     uint32_t hz_max_az = cap_to_calibration(STEPPER_AZ, effective_hz_max(az_hz_max, CL_HZ_MAX_AZ));
     uint32_t hz_max_el = cap_to_calibration(STEPPER_EL, effective_hz_max(el_hz_max, CL_HZ_MAX_EL));
 
+    motorcal_result_t cal_az, cal_el;
+    motorcal_result(STEPPER_AZ, &cal_az);
+    motorcal_result(STEPPER_EL, &cal_el);
     axis_loop_t az = {
         .active = has_az, .target = az_deg,
         .hz_max = hz_max_az, .kp = CL_KP_AZ,
+        .spd = cal_az.valid ? cal_az.steps_per_deg : 0.0f,
+        .accel_dps2 = MOVE_ACCEL_DPS2_AZ,
     };
     axis_loop_t el = {
         .active = has_el, .target = el_deg,
         .hz_max = hz_max_el, .kp = CL_KP_EL,
+        .spd = cal_el.valid ? cal_el.steps_per_deg : 0.0f,
+        .accel_dps2 = MOVE_ACCEL_DPS2_EL,
     };
 
     uint64_t t_start  = esp_timer_get_time() / 1000;

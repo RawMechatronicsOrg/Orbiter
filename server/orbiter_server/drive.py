@@ -38,13 +38,17 @@ class AxisDrive:
     hz_default: int
 
 
-#: AZ is the light axis and runs fast; EL carries the whole arm, so its band
-#: is lower to keep sweeps from over-shooting.
+#: The bands reach what motor self-calibration measured on the v2 bench
+#: (AZ ~104 deg/s, EL ~77 deg/s, both tracking to the 10 kHz generator
+#: ceiling); the firmware caps each move at its axis' calibrated ceiling
+#: anyway, and brakes on a time-optimal profile, so a high knob no longer
+#: means overshoot. The old 1000 Hz EL band (11 deg/s) made every ring change
+#: of a scan crawl.
 AXES: dict[str, AxisDrive] = {
     "az": AxisDrive(steps_per_deg_nominal=_USTEPS_PER_MOTOR_REV * 7 / 360,
-                    hz_min=100, hz_max=4000, hz_default=2100),
+                    hz_min=100, hz_max=6500, hz_default=2100),
     "el": AxisDrive(steps_per_deg_nominal=_USTEPS_PER_MOTOR_REV * 10 / 360,
-                    hz_min=50, hz_max=1000, hz_default=350),
+                    hz_min=50, hz_max=6000, hz_default=350),
 }
 
 

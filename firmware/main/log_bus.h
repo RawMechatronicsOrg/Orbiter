@@ -33,6 +33,13 @@ void log_bus_init(void);
 /* Register WebSocket route on the given httpd server. */
 esp_err_t log_bus_register_ws(httpd_handle_t server, const char *uri);
 
+/*
+ * httpd `close_fn`: drops the socket from the WebSocket client table, then
+ * closes it. Install it as `httpd_config_t.close_fn` so a closed (and later
+ * reused) fd is never written to as a WebSocket.
+ */
+void log_bus_on_close(httpd_handle_t hd, int sockfd);
+
 /* Append a formatted event to the bus and broadcast to active WS clients. */
 void log_bus_emit(log_bus_level_t lvl, const char *tag, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));

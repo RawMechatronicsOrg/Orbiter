@@ -276,6 +276,22 @@ typedef struct {
 static void ws_send_worker(void *arg)
 {
     ws_send_ctx_t *c = (ws_send_ctx_t *)arg;
+
+    /*
+     * The fd in our table may no longer be this WebSocket: httpd closes
+     * sockets on its own (LRU purge when the pool is full, peer resets), and
+     * lwIP hands the same number to the next connection — typically an HTTP
+     * request, which then got a pose frame spliced into its response while
+     * the real client heard silence. log_bus_on_close() drops closed fds;
+     * this check catches whatever is in flight when that happens.
+     */
+    if (httpd_ws_get_fd_info(s_server, c->fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+        clients_remove(c->fd);
+        if (c->payload) free(c->payload);
+        free(c);
+        return;
+    }
+
     httpd_ws_frame_t frame = {
         .final   = true,
         .type    = c->type,
@@ -283,6 +299,10 @@ static void ws_send_worker(void *arg)
         .len     = c->len,
     };
     esp_err_t err = httpd_ws_send_frame_async(s_server, c->fd, &frame);
+    /* httpd ranks sockets for LRU purge by what it RECEIVES; a stream we only
+     * write to looked idle and was the first to be closed when HTTP traffic
+     * filled the pool. Every delivered frame counts as activity. */
+    if (err == ESP_OK) httpd_sess_update_lru_counter(s_server, c->fd);
     clients_record_send(c->fd, err == ESP_OK);
     if (c->payload) free(c->payload);
     free(c);
@@ -426,6 +446,13 @@ static void log_bus_pump_task(void *arg)
 }
 
 /* ── Public API: lifecycle ─────────────────────────────────────────────── */
+
+void log_bus_on_close(httpd_handle_t hd, int sockfd)
+{
+    (void)hd;
+    clients_remove(sockfd);
+    close(sockfd);
+}
 
 void log_bus_init(void)
 {
