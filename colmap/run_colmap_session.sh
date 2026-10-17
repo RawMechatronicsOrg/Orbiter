@@ -101,6 +101,27 @@ if [[ "$POSE_REFINE" != "rounds" && "$POSE_REFINE" != "none" ]]; then
 fi
 REFINE_MAX_ROUNDS=8
 
+# Memory cap (GB) for PatchMatch's map cache and for fusion. By default COLMAP
+# lets the PatchMatch cache grow to 32 GB and fusion load every map at once
+# (~30 GB for 361 views at 2400 px), which got a run OOM-killed on a 31 GB host.
+# The cache changes speed, not results. Unset keeps COLMAP's defaults.
+CACHE_GB="${ORBITER_COLMAP_CACHE_GB:-}"
+PM_CACHE_FLAG=""
+FUSION_CACHE_FLAG=""
+if [[ -n "$CACHE_GB" ]]; then
+    PM_CACHE_FLAG="--PatchMatchStereo.cache_size ${CACHE_GB}"
+    FUSION_CACHE_FLAG="--StereoFusion.use_cache 1 --StereoFusion.cache_size ${CACHE_GB}"
+fi
+
+# An interrupted run that already undistorted the refined model resumes at
+# PatchMatch, which skips views whose maps exist. Delete colmap/dense to redo
+# the sparse and refinement stages.
+RESUME_DENSE=0
+if [[ "$POSE_REFINE" == "rounds" && -f "$REFINED_DIR/final/images.bin" \
+      && -f "$DENSE_DIR/stereo/patch-match.cfg" ]]; then
+    RESUME_DENSE=1
+fi
+
 # Object masks (colmap/masks/generate_colmap_masks.py) — picked up
 # automatically when the session has a non-empty masks/ dir. White = keep
 # features, black = suppress (the static room).
@@ -181,6 +202,8 @@ echo "  use GPU    : $([[ $USE_GPU == 1 ]] && echo yes || echo no)"
 echo "  masks      : $([[ -n $MASK_FLAG ]] && echo "$MASKS_DIR" || echo none)"
 echo "  dense size : ${DENSE_MAX_IMAGE_SIZE:-full}"
 echo "  pose refine: ${POSE_REFINE}"
+echo "  cache (GB) : ${CACHE_GB:-colmap default}"
+echo "  resume     : $([[ $RESUME_DENSE == 1 ]] && echo "yes, at patch_match_stereo" || echo no)"
 echo "  dry run    : $([[ $DRY_RUN == 1 ]] && echo yes || echo no)"
 
 if (( DRY_RUN == 0 )); then
@@ -207,80 +230,87 @@ step "2/8 exhaustive_matcher (gpu=$USE_GPU)" \
 step "3/8 convert sfm_priors.json -> COLMAP text model (sync to database)" \
     python3 /usr/local/bin/sfm_priors_to_colmap.py "$PRIORS_JSON" "$PRIORS_SPARSE" --database "$DATABASE"
 
-step "4/8 point_triangulator (priors -> sparse/0)" \
-    colmap point_triangulator \
-        --database_path "$DATABASE" \
-        --image_path    "$IMAGE_PATH" \
-        --input_path    "$PRIORS_SPARSE" \
-        --output_path   "$SPARSE_OUT"
+if (( RESUME_DENSE )); then
+    echo
+    echo "=== 4-6/8 skipped: dense/ already undistorted from sparse_refined/final, resuming ==="
+else
+    step "4/8 point_triangulator (priors -> sparse/0)" \
+        colmap point_triangulator \
+            --database_path "$DATABASE" \
+            --image_path    "$IMAGE_PATH" \
+            --input_path    "$PRIORS_SPARSE" \
+            --output_path   "$SPARSE_OUT"
 
-# The model the dense stage starts from: the refined one when refinement is on.
-DENSE_INPUT="$SPARSE_OUT"
-if [[ "$POSE_REFINE" == "rounds" ]]; then
-    if (( DRY_RUN == 0 )); then
-        rm -rf "$REFINED_DIR"
-    fi
-    model="$SPARSE_OUT"
-    prev_track=0
-    for (( round = 1; round <= REFINE_MAX_ROUNDS; round++ )); do
-        (( DRY_RUN )) || mkdir -p "$REFINED_DIR/ba$round" "$REFINED_DIR/tri$round"
-        step "5/8 refine round $round: bundle_adjuster" \
+    # The model the dense stage starts from: the refined one when refinement is on.
+    DENSE_INPUT="$SPARSE_OUT"
+    if [[ "$POSE_REFINE" == "rounds" ]]; then
+        if (( DRY_RUN == 0 )); then
+            rm -rf "$REFINED_DIR"
+        fi
+        model="$SPARSE_OUT"
+        prev_track=0
+        for (( round = 1; round <= REFINE_MAX_ROUNDS; round++ )); do
+            (( DRY_RUN )) || mkdir -p "$REFINED_DIR/ba$round" "$REFINED_DIR/tri$round"
+            step "5/8 refine round $round: bundle_adjuster" \
+                colmap bundle_adjuster \
+                    --input_path  "$model" \
+                    --output_path "$REFINED_DIR/ba$round" \
+                    --BundleAdjustment.refine_principal_point 0
+            step "5/8 refine round $round: point_triangulator (from scratch)" \
+                colmap point_triangulator \
+                    --database_path "$DATABASE" \
+                    --image_path    "$IMAGE_PATH" \
+                    --input_path    "$REFINED_DIR/ba$round" \
+                    --output_path   "$REFINED_DIR/tri$round" \
+                    --clear_points  1
+            model="$REFINED_DIR/tri$round"
+            (( DRY_RUN )) && break
+            track="$(colmap model_analyzer --path "$model" 2>&1 | awk '/Mean track length/ {print $NF}')"
+            echo "  round ${round}: mean track length ${track}"
+            if awk -v a="$prev_track" -v b="$track" 'BEGIN { exit !(a > 0 && b < a * 1.03) }'; then
+                break
+            fi
+            prev_track="$track"
+        done
+        (( DRY_RUN )) || mkdir -p "$REFINED_DIR/final"
+        step "5/8 refine: final bundle_adjuster -> sparse_refined/final" \
             colmap bundle_adjuster \
                 --input_path  "$model" \
-                --output_path "$REFINED_DIR/ba$round" \
+                --output_path "$REFINED_DIR/final" \
                 --BundleAdjustment.refine_principal_point 0
-        step "5/8 refine round $round: point_triangulator (from scratch)" \
-            colmap point_triangulator \
-                --database_path "$DATABASE" \
-                --image_path    "$IMAGE_PATH" \
-                --input_path    "$REFINED_DIR/ba$round" \
-                --output_path   "$REFINED_DIR/tri$round" \
-                --clear_points  1
-        model="$REFINED_DIR/tri$round"
-        (( DRY_RUN )) && break
-        track="$(colmap model_analyzer --path "$model" 2>&1 | awk '/Mean track length/ {print $NF}')"
-        echo "  round ${round}: mean track length ${track}"
-        if awk -v a="$prev_track" -v b="$track" 'BEGIN { exit !(a > 0 && b < a * 1.03) }'; then
-            break
+        DENSE_INPUT="$REFINED_DIR/final"
+        if (( DRY_RUN == 0 )); then
+            rm -rf "$REFINED_DIR"/ba* "$REFINED_DIR"/tri*
+            colmap model_analyzer --path "$DENSE_INPUT" 2>&1 | grep -E "Images:|Points:|Mean track|reprojection" || true
         fi
-        prev_track="$track"
-    done
-    (( DRY_RUN )) || mkdir -p "$REFINED_DIR/final"
-    step "5/8 refine: final bundle_adjuster -> sparse_refined/final" \
-        colmap bundle_adjuster \
-            --input_path  "$model" \
-            --output_path "$REFINED_DIR/final" \
-            --BundleAdjustment.refine_principal_point 0
-    DENSE_INPUT="$REFINED_DIR/final"
-    if (( DRY_RUN == 0 )); then
-        rm -rf "$REFINED_DIR"/ba* "$REFINED_DIR"/tri*
-        colmap model_analyzer --path "$DENSE_INPUT" 2>&1 | grep -E "Images:|Points:|Mean track|reprojection" || true
+    else
+        echo
+        echo "=== 5/8 pose refinement: off (dense on prior poses) ==="
     fi
-else
-    echo
-    echo "=== 5/8 pose refinement: off (dense on prior poses) ==="
-fi
 
-step "6/8 image_undistorter ($(basename "$(dirname "$DENSE_INPUT")")/$(basename "$DENSE_INPUT") -> dense/)" \
-    colmap image_undistorter \
-        --image_path    "$IMAGE_PATH" \
-        --input_path    "$DENSE_INPUT" \
-        --output_path   "$DENSE_DIR" \
-        --output_type   COLMAP \
-        $DENSE_SIZE_FLAG
+    step "6/8 image_undistorter ($(basename "$(dirname "$DENSE_INPUT")")/$(basename "$DENSE_INPUT") -> dense/)" \
+        colmap image_undistorter \
+            --image_path    "$IMAGE_PATH" \
+            --input_path    "$DENSE_INPUT" \
+            --output_path   "$DENSE_DIR" \
+            --output_type   COLMAP \
+            $DENSE_SIZE_FLAG
+fi
 
 step "7/8 patch_match_stereo" \
     colmap patch_match_stereo \
         --workspace_path        "$DENSE_DIR" \
         --workspace_format      COLMAP \
-        --PatchMatchStereo.geom_consistency true
+        --PatchMatchStereo.geom_consistency true \
+        $PM_CACHE_FLAG
 
 step "8/8 stereo_fusion -> fused.ply" \
     colmap stereo_fusion \
         --workspace_path        "$DENSE_DIR" \
         --workspace_format      COLMAP \
         --input_type            geometric \
-        --output_path           "$FUSED_PLY"
+        --output_path           "$FUSED_PLY" \
+        $FUSION_CACHE_FLAG
 
 if (( DRY_RUN )); then
     echo
