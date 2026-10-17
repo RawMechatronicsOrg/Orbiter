@@ -74,8 +74,23 @@ static const char *TAG = "motion";
  * 8° scan step spent ~2 s on its tail. Needs steps/deg, hence calibration;
  * an uncalibrated axis keeps the P law.
  */
-#define MOVE_ACCEL_DPS2_AZ  400.0f  /* table: light, rigid                    */
-#define MOVE_ACCEL_DPS2_EL  250.0f  /* arm + phone: gentler, less ringing     */
+#define MOVE_ACCEL_DPS2_AZ  250.0f  /* table                                  */
+#define MOVE_ACCEL_DPS2_EL  200.0f  /* arm + phone: gentler, less ringing     */
+/*
+ * The last MOVE_CREEP_DEG are crept at MOVE_CREEP_DPS: the braking curve ends
+ * at the creep speed on the zone's edge rather than at zero on the target.
+ * Braking straight onto the target overshot it by a little (encoder latency,
+ * belt stretch), and the reversal then had to cross the AZ belt's ~0.35°
+ * backlash — more than twice the 0.15° tolerance — so the table hunted
+ * around the target until the move timed out (seen on the bench at 400°/s²).
+ */
+#define MOVE_CREEP_DEG      0.6f
+#define MOVE_CREEP_DPS      3.0f
+/*
+ * Crossing the target inside this band ends the move instead of reversing:
+ * a reversal there only spends itself in the backlash.
+ */
+#define MOVE_CROSS_BAND_DEG 0.5f
 #define CL_HZ_OVERRIDE_MAX  STEPPER_MAX_STEP_HZ   /* hard ceiling for a server-supplied per-move
                                        speed cap — sanity clamp on az_hz_max /
                                        el_hz_max so a stray value can't command an
@@ -515,6 +530,7 @@ typedef struct {
     float         accel_dps2; /* profile acceleration             */
     float         cur_f;      /* cur_hz before rounding           */
     int64_t       last_us;    /* previous tick, for dt            */
+    int8_t        last_sign;  /* sign of the previous error       */
 } axis_loop_t;
 
 /*
@@ -557,6 +573,22 @@ static esp_err_t cl_tick_axis(axis_loop_t *a, stepper_axis_t sax, float current_
     float err  = angle_delta(current_deg, a->target);   /* signed shortest path */
     float aerr = fabsf(err);
 
+    /* Calibrated profile: crossing the target near it counts as arrival — a
+     * reversal there would only spend itself in the backlash (see
+     * MOVE_CROSS_BAND_DEG). */
+    int8_t sign = (err >= 0.0f) ? 1 : -1;
+    bool crossed = a->spd > 0.0f && a->last_sign != 0 && sign != a->last_sign &&
+                   aerr <= MOVE_CROSS_BAND_DEG;
+    a->last_sign = sign;
+    if (crossed) {
+        if (a->running) stepper_stop(sax);
+        a->running = false;
+        a->cur_hz  = 0;
+        a->cur_f   = 0.0f;
+        a->settled = true;
+        return ESP_OK;
+    }
+
     /* Within tolerance — stop and debounce. */
     if (aerr <= CL_TOL_DEG) {
         if (a->running) {
@@ -571,16 +603,19 @@ static esp_err_t cl_tick_axis(axis_loop_t *a, stepper_axis_t sax, float current_
     a->in_tol = 0;
 
     if (a->spd > 0.0f) {
-        /* Time-optimal: brake along sqrt(2·a·err), accelerate at a. Aim the
-         * braking curve at the middle of the tolerance band so the last tick
-         * lands inside it rather than on its edge. */
+        /* Accelerate at a, cruise at the cap, brake along sqrt(2·a·err)
+         * onto the creep zone (MOVE_CREEP_*). */
         int64_t now = esp_timer_get_time();
         float dt = a->last_us ? (float)(now - a->last_us) / 1e6f : (float)CL_TICK_MS / 1000.0f;
         if (dt > 0.05f) dt = 0.05f;
         a->last_us = now;
 
-        float brake = aerr - 0.5f * CL_TOL_DEG;
-        float v_dps = sqrtf(2.0f * a->accel_dps2 * (brake > 0.0f ? brake : 0.0f));
+        /* Brake so the axis reaches the creep zone at the creep speed, then
+         * creep to the tolerance band. */
+        float beyond = aerr - MOVE_CREEP_DEG;
+        float v_dps = (beyond > 0.0f)
+            ? sqrtf(MOVE_CREEP_DPS * MOVE_CREEP_DPS + 2.0f * a->accel_dps2 * beyond)
+            : MOVE_CREEP_DPS;
         float want_f = v_dps * a->spd;
         if (want_f > (float)a->hz_max) want_f = (float)a->hz_max;
         if (want_f < (float)CL_HZ_MIN) want_f = (float)CL_HZ_MIN;
