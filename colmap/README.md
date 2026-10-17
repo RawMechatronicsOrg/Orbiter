@@ -85,7 +85,7 @@ running individual steps by hand.
 
 ## Pipeline
 
-The wrapper executes seven steps, halting on the first error:
+The wrapper executes eight steps, halting on the first error:
 
 | # | Step                              | Notes                                                  |
 |---|-----------------------------------|--------------------------------------------------------|
@@ -93,9 +93,10 @@ The wrapper executes seven steps, halting on the first error:
 | 2 | `colmap exhaustive_matcher`       | Pairwise match across all images.                      |
 | 3 | `sfm_priors_to_colmap.py --database` | Priors JSON -> COLMAP text model, image/frame ids synced to the database; also fills `pose_priors` and emits `rigs.txt`/`frames.txt` (COLMAP >= 3.13). |
 | 4 | `colmap point_triangulator`       | Uses the prior sparse as input, triangulates points.   |
-| 5 | `colmap image_undistorter`        | Sparse -> dense workspace, undistorted images.         |
-| 6 | `colmap patch_match_stereo`       | Per-image depth maps (slow; benefits hugely from GPU). |
-| 7 | `colmap stereo_fusion`            | Depth maps -> single fused `.ply` point cloud.         |
+| 5 | `bundle_adjuster` + `point_triangulator` rounds | Refines the prior poses (they are off by millimetres, more at high elevation) until a round adds under 3% mean track length, max 8 rounds -> `sparse_refined/final`. `ORBITER_COLMAP_POSE_REFINE=none` skips it. |
+| 6 | `colmap image_undistorter`        | Sparse -> dense workspace, undistorted images. `ORBITER_COLMAP_DENSE_MAX_IMAGE_SIZE` caps the size. |
+| 7 | `colmap patch_match_stereo`       | Per-image depth maps (slow; benefits hugely from GPU). |
+| 8 | `colmap stereo_fusion`            | Depth maps -> single fused `.ply` point cloud.         |
 
 Each step prints `[PROFILE]` start/end markers with durations. Frames are
 read from the session's `photos/` dir — `POST /scans/<sid>/sfm_priors`

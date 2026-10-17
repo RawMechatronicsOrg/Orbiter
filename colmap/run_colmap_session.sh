@@ -9,7 +9,8 @@
 # Writes:   /data/scans/<sid>/colmap/
 #               sparse_priors/                       (cameras/images/rigs/frames + points3D)
 #               database.db                          (COLMAP working DB)
-#               sparse/0/                            (triangulated sparse)
+#               sparse/0/                            (triangulated sparse, prior poses)
+#               sparse_refined/final/                (poses refined, see POSE_REFINE)
 #               dense/                               (undistorted + stereo workspace)
 #               dense/fused.ply                      (final point cloud)
 #
@@ -53,6 +54,7 @@ COLMAP_DIR="${SESSION_DIR}/colmap"
 PRIORS_SPARSE="${COLMAP_DIR}/sparse_priors"
 DATABASE="${COLMAP_DIR}/database.db"
 SPARSE_OUT="${COLMAP_DIR}/sparse/0"
+REFINED_DIR="${COLMAP_DIR}/sparse_refined"
 DENSE_DIR="${COLMAP_DIR}/dense"
 FUSED_PLY="${DENSE_DIR}/fused.ply"
 
@@ -79,6 +81,25 @@ DENSE_SIZE_FLAG=""
 if [[ -n "$DENSE_MAX_IMAGE_SIZE" ]]; then
     DENSE_SIZE_FLAG="--max_image_size ${DENSE_MAX_IMAGE_SIZE}"
 fi
+
+# Pose refinement before the dense stage. The rig's prior poses are off by
+# millimetres, growing with elevation (2-3 mm at 0-22 deg, 13 mm / 1.9 deg at
+# 75 deg on the 2026-10-17 bench), so triangulating with them frozen breaks
+# tracks (mean length 2.7) and leaves a thick, blurred surface. "rounds"
+# alternates bundle adjustment (poses, focal, distortion) with re-triangulating
+# from scratch on the adjusted poses until a round adds under 3% mean track
+# length (at most REFINE_MAX_ROUNDS); on that scan five rounds took the track
+# length to 5.8 and the table plane from 4.4 to 2.4 mm RMS. It starts from
+# the priors, so the model stays in the turntable frame. (pose_prior_mapper
+# reached the same frame but needed ~2 h of CPU per scan; global_mapper
+# ignores the priors and, with the static room in view, came out 258 mm off
+# them.) "none" builds the dense cloud on the prior poses as before.
+POSE_REFINE="${ORBITER_COLMAP_POSE_REFINE:-rounds}"
+if [[ "$POSE_REFINE" != "rounds" && "$POSE_REFINE" != "none" ]]; then
+    echo "run_colmap_session.sh: ORBITER_COLMAP_POSE_REFINE must be rounds or none, got: $POSE_REFINE" >&2
+    exit 2
+fi
+REFINE_MAX_ROUNDS=8
 
 # Object masks (colmap/masks/generate_colmap_masks.py) — picked up
 # automatically when the session has a non-empty masks/ dir. White = keep
@@ -159,6 +180,7 @@ echo "  session dir: ${SESSION_DIR}"
 echo "  use GPU    : $([[ $USE_GPU == 1 ]] && echo yes || echo no)"
 echo "  masks      : $([[ -n $MASK_FLAG ]] && echo "$MASKS_DIR" || echo none)"
 echo "  dense size : ${DENSE_MAX_IMAGE_SIZE:-full}"
+echo "  pose refine: ${POSE_REFINE}"
 echo "  dry run    : $([[ $DRY_RUN == 1 ]] && echo yes || echo no)"
 
 if (( DRY_RUN == 0 )); then
@@ -168,7 +190,7 @@ fi
 # Wall-clock start for the end-of-run total (per-step times come from step()).
 SCRIPT_START=$(date +%s.%N)
 
-step "1/7 feature_extractor (gpu=$USE_GPU)" \
+step "1/8 feature_extractor (gpu=$USE_GPU)" \
     colmap feature_extractor \
         --database_path "$DATABASE" \
         --image_path    "$IMAGE_PATH" \
@@ -177,36 +199,83 @@ step "1/7 feature_extractor (gpu=$USE_GPU)" \
         $MASK_FLAG \
         $EXTRACT_GPU_FLAG
 
-step "2/7 exhaustive_matcher (gpu=$USE_GPU)" \
+step "2/8 exhaustive_matcher (gpu=$USE_GPU)" \
     colmap exhaustive_matcher \
         --database_path "$DATABASE" \
         $MATCH_GPU_FLAG
 
-step "3/7 convert sfm_priors.json -> COLMAP text model (sync to database)" \
+step "3/8 convert sfm_priors.json -> COLMAP text model (sync to database)" \
     python3 /usr/local/bin/sfm_priors_to_colmap.py "$PRIORS_JSON" "$PRIORS_SPARSE" --database "$DATABASE"
 
-step "4/7 point_triangulator (priors -> sparse/0)" \
+step "4/8 point_triangulator (priors -> sparse/0)" \
     colmap point_triangulator \
         --database_path "$DATABASE" \
         --image_path    "$IMAGE_PATH" \
         --input_path    "$PRIORS_SPARSE" \
         --output_path   "$SPARSE_OUT"
 
-step "5/7 image_undistorter (sparse/0 -> dense/)" \
+# The model the dense stage starts from: the refined one when refinement is on.
+DENSE_INPUT="$SPARSE_OUT"
+if [[ "$POSE_REFINE" == "rounds" ]]; then
+    if (( DRY_RUN == 0 )); then
+        rm -rf "$REFINED_DIR"
+    fi
+    model="$SPARSE_OUT"
+    prev_track=0
+    for (( round = 1; round <= REFINE_MAX_ROUNDS; round++ )); do
+        (( DRY_RUN )) || mkdir -p "$REFINED_DIR/ba$round" "$REFINED_DIR/tri$round"
+        step "5/8 refine round $round: bundle_adjuster" \
+            colmap bundle_adjuster \
+                --input_path  "$model" \
+                --output_path "$REFINED_DIR/ba$round" \
+                --BundleAdjustment.refine_principal_point 0
+        step "5/8 refine round $round: point_triangulator (from scratch)" \
+            colmap point_triangulator \
+                --database_path "$DATABASE" \
+                --image_path    "$IMAGE_PATH" \
+                --input_path    "$REFINED_DIR/ba$round" \
+                --output_path   "$REFINED_DIR/tri$round" \
+                --clear_points  1
+        model="$REFINED_DIR/tri$round"
+        (( DRY_RUN )) && break
+        track="$(colmap model_analyzer --path "$model" 2>&1 | awk '/Mean track length/ {print $NF}')"
+        echo "  round ${round}: mean track length ${track}"
+        if awk -v a="$prev_track" -v b="$track" 'BEGIN { exit !(a > 0 && b < a * 1.03) }'; then
+            break
+        fi
+        prev_track="$track"
+    done
+    (( DRY_RUN )) || mkdir -p "$REFINED_DIR/final"
+    step "5/8 refine: final bundle_adjuster -> sparse_refined/final" \
+        colmap bundle_adjuster \
+            --input_path  "$model" \
+            --output_path "$REFINED_DIR/final" \
+            --BundleAdjustment.refine_principal_point 0
+    DENSE_INPUT="$REFINED_DIR/final"
+    if (( DRY_RUN == 0 )); then
+        rm -rf "$REFINED_DIR"/ba* "$REFINED_DIR"/tri*
+        colmap model_analyzer --path "$DENSE_INPUT" 2>&1 | grep -E "Images:|Points:|Mean track|reprojection" || true
+    fi
+else
+    echo
+    echo "=== 5/8 pose refinement: off (dense on prior poses) ==="
+fi
+
+step "6/8 image_undistorter ($(basename "$(dirname "$DENSE_INPUT")")/$(basename "$DENSE_INPUT") -> dense/)" \
     colmap image_undistorter \
         --image_path    "$IMAGE_PATH" \
-        --input_path    "$SPARSE_OUT" \
+        --input_path    "$DENSE_INPUT" \
         --output_path   "$DENSE_DIR" \
         --output_type   COLMAP \
         $DENSE_SIZE_FLAG
 
-step "6/7 patch_match_stereo" \
+step "7/8 patch_match_stereo" \
     colmap patch_match_stereo \
         --workspace_path        "$DENSE_DIR" \
         --workspace_format      COLMAP \
         --PatchMatchStereo.geom_consistency true
 
-step "7/7 stereo_fusion -> fused.ply" \
+step "8/8 stereo_fusion -> fused.ply" \
     colmap stereo_fusion \
         --workspace_path        "$DENSE_DIR" \
         --workspace_format      COLMAP \
