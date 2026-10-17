@@ -101,16 +101,21 @@ if [[ "$POSE_REFINE" != "rounds" && "$POSE_REFINE" != "none" ]]; then
 fi
 REFINE_MAX_ROUNDS=8
 
-# Memory cap (GB) for PatchMatch's map cache and for fusion. By default COLMAP
-# lets the PatchMatch cache grow to 32 GB and fusion load every map at once
-# (~30 GB for 361 views at 2400 px), which got a run OOM-killed on a 31 GB host.
-# The cache changes speed, not results. Unset keeps COLMAP's defaults.
+# Memory caps (GB). COLMAP lets the PatchMatch map cache grow to 32 GB, which
+# got a 361-view run at 2400 px OOM-killed on a 31 GB host; capping it changes
+# speed, not results. Fusion loads every map at once (~30 GB for that scan);
+# its cache is a separate knob because a cache much smaller than the maps
+# thrashes: 8 GB for ~30 GB of maps sat on the first image for over 30 min.
+# Unset keeps COLMAP's defaults (fusion: no cache).
 CACHE_GB="${ORBITER_COLMAP_CACHE_GB:-}"
+FUSION_CACHE_GB="${ORBITER_COLMAP_FUSION_CACHE_GB:-}"
 PM_CACHE_FLAG=""
 FUSION_CACHE_FLAG=""
 if [[ -n "$CACHE_GB" ]]; then
     PM_CACHE_FLAG="--PatchMatchStereo.cache_size ${CACHE_GB}"
-    FUSION_CACHE_FLAG="--StereoFusion.use_cache 1 --StereoFusion.cache_size ${CACHE_GB}"
+fi
+if [[ -n "$FUSION_CACHE_GB" ]]; then
+    FUSION_CACHE_FLAG="--StereoFusion.use_cache 1 --StereoFusion.cache_size ${FUSION_CACHE_GB}"
 fi
 
 # An interrupted run that already undistorted the refined model resumes at
@@ -202,7 +207,7 @@ echo "  use GPU    : $([[ $USE_GPU == 1 ]] && echo yes || echo no)"
 echo "  masks      : $([[ -n $MASK_FLAG ]] && echo "$MASKS_DIR" || echo none)"
 echo "  dense size : ${DENSE_MAX_IMAGE_SIZE:-full}"
 echo "  pose refine: ${POSE_REFINE}"
-echo "  cache (GB) : ${CACHE_GB:-colmap default}"
+echo "  cache (GB) : patch match ${CACHE_GB:-colmap default}, fusion ${FUSION_CACHE_GB:-none}"
 echo "  resume     : $([[ $RESUME_DENSE == 1 ]] && echo "yes, at patch_match_stereo" || echo no)"
 echo "  dry run    : $([[ $DRY_RUN == 1 ]] && echo yes || echo no)"
 
