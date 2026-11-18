@@ -92,8 +92,10 @@ export function actionSupported(a: CaptureActionDef, f: RigFeatures): boolean {
 }
 
 /** What lights the photo of the action under way (`model.scan_action`), or
- *  null when none is, or it is a plain photo. */
+ *  null when none is, or it is a plain photo. `sweep`: a laser sweep between
+ *  two points of a scan with sweeps. */
 export function actionLighting(action: unknown): string | null {
+  if (action === 'sweep') return 'laser sweep';
   return CAPTURE_ACTIONS.find((a) => a.key === action)?.lighting ?? null;
 }
 

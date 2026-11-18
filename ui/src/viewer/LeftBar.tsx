@@ -53,6 +53,19 @@ export function LeftBar({ commands }: { commands: Commands }) {
       ? (initialD.actions as string[])
       : ['photo'],
   );
+  // Laser sweeps between the points (`discrete.sweep`, docs/SWEEP.md "Scan
+  // with sweeps"): the speed and the light are edited here; the plan's other
+  // sweep fields (video settings, lead) are kept as the server has them.
+  const initialSweep =
+    initialD.sweep && typeof initialD.sweep === 'object'
+      ? (initialD.sweep as Record<string, unknown>)
+      : null;
+  const [sweepRest] = useState(initialSweep ?? {});
+  const [sweepOn, setSweepOn] = useState(initialSweep != null);
+  const [sweepSpeed, setSweepSpeed] = useState(String(initialSweep?.speed_deg_s ?? 3));
+  const [sweepLight, setSweepLight] = useState(
+    typeof initialSweep?.light === 'string' ? initialSweep.light : 'off',
+  );
 
   const captureCount = Array.isArray(model.captures) ? model.captures.length : 0;
 
@@ -104,9 +117,20 @@ export function LeftBar({ commands }: { commands: Commands }) {
     if (travel && (v < travel.min || v > travel.max)) return `outside ${travelText(travel)}`;
     return null;
   };
-  const planValid = (Object.keys(discrete) as (keyof typeof discrete)[]).every(
-    (k) => fieldError(k) == null,
-  );
+  // The sweep speed: the server takes 0 < speed ≤ 30 °/s (models.SweepPlan).
+  const speed = parseNum(sweepSpeed);
+  const speedError = !sweepOn
+    ? null
+    : speed == null
+      ? 'not a number'
+      : speed > 0 && speed <= 30
+        ? null
+        : 'must be > 0 and ≤ 30';
+  // The lights a sweep can be filmed under: off, or one the rig reports.
+  const sweepLights = ['off', ...(features.lights ?? []).filter((l) => l !== 'off')];
+  const planValid =
+    (Object.keys(discrete) as (keyof typeof discrete)[]).every((k) => fieldError(k) == null) &&
+    speedError == null;
 
   /** The plan from the form, or null while a field is invalid. */
   const planFromForm = useCallback(() => {
@@ -126,9 +150,13 @@ export function LeftBar({ commands }: { commands: Commands }) {
         el_steps: elSteps,
         az_step_deg: azStep,
         actions: actions.length ? actions : ['photo'],
+        sweep:
+          sweepOn && speed != null
+            ? { ...sweepRest, speed_deg_s: speed, light: sweepLight }
+            : null,
       },
     };
-  }, [discrete, actions, planValid]);
+  }, [discrete, actions, planValid, sweepOn, speed, sweepLight, sweepRest]);
 
   // Auto-apply the plan whenever a field changes (debounced) so the scan
   // preview rebuilds live — no manual "Apply" step. Start scan also carries
@@ -260,6 +288,70 @@ export function LeftBar({ commands }: { commands: Commands }) {
               {unsupported.map((a) => a.lighting ?? a.label).join(', ')} — untick{' '}
               {unsupported.length > 1 ? 'them' : 'it'}, or the scan is refused
             </div>
+          )}
+
+          <label
+            className={
+              'mt-1 flex items-center gap-2 text-[13px] ' +
+              (sweepOn && !features.laser ? 'text-amber-300' : '')
+            }
+            title={
+              'every move from one point to the next is a laser sweep: the table turns ' +
+              'with the laser on while the capture node films it (docs/SWEEP.md)'
+            }
+          >
+            <input
+              type="checkbox"
+              className={cls.check}
+              checked={sweepOn}
+              onChange={(e) => setSweepOn(e.target.checked)}
+            />
+            laser sweeps between points
+          </label>
+          {sweepOn && (
+            <>
+              <div>
+                <label className="flex items-center gap-2">
+                  <span className="shrink-0 w-24 text-[13px] text-inkdim">speed °/s</span>
+                  <Input
+                    value={sweepSpeed}
+                    aria-invalid={speedError != null}
+                    className={speedError ? 'border-red-500/70' : undefined}
+                    onChange={(e) => setSweepSpeed(e.target.value)}
+                  />
+                </label>
+                {speedError && (
+                  <div className="pl-[6.5rem] text-[11px] text-red-300">{speedError}</div>
+                )}
+              </div>
+              <label className="flex items-center gap-2">
+                <span className="shrink-0 w-24 text-[13px] text-inkdim">sweep light</span>
+                <select
+                  value={sweepLight}
+                  onChange={(e) => setSweepLight(e.target.value)}
+                  className="w-full rounded-md border border-fieldline bg-field px-2.5 py-1 font-mono text-[13px] text-zinc-100 focus:border-accent/40 focus:outline-1 focus:outline-accent"
+                >
+                  {(sweepLights.includes(sweepLight)
+                    ? sweepLights
+                    : [...sweepLights, sweepLight]
+                  ).map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!features.laser && (
+                <div className="text-[11px] text-amber-300">
+                  the rig does not report a laser — the scan is refused
+                </div>
+              )}
+              {sweepLight !== 'off' && !sweepLights.includes(sweepLight) && (
+                <div className="text-[11px] text-amber-300">
+                  the rig does not report the {sweepLight} light — the scan is refused
+                </div>
+              )}
+            </>
           )}
         </CardContent>
 
