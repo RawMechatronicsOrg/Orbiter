@@ -50,6 +50,7 @@ orbiter-native = "orbiter_native.__main__:main"
 orbiter-rigcheck = "orbiter_native.rigcheck:main"
 orbiter-recon = "orbiter_native.reconcli:main"
 orbiter-markermap = "orbiter_native.markermapcli:main"
+orbiter-sweep = "orbiter_native.sweep:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
