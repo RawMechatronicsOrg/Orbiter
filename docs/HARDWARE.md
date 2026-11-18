@@ -69,11 +69,45 @@ The firmware drives one of two stepper wirings, chosen at build time in
 The firmware does not drive MS1 / MS2 / MS3. On the wired bench they are
 tied to 3.3 V for 1/16 microstepping on both drivers (pull-up to VCC).
 
+ENABLE is driven HIGH (drivers off) as the first thing the firmware does,
+and stays there until a client enables the motors. Between reset and that
+moment the ESP32 pin floats, and an A4988 carrier whose ENABLE is left
+unconnected is enabled: the drivers are on for that short time. A 10 kΩ resistor from
+ENABLE to 3.3 V closes the gap — it holds the drivers off whenever the ESP32
+is not driving the pin, and the firmware's LOW overrides it when the motors
+are wanted.
+
 On `ORBITER_BOARD_SIMPLE` the carrier's load outputs OUT A–D (GPIO 12, 2, 5,
 17) and the DSLR remote FOCUS / SHUTTER (GPIO 32, 33) are driven low at
-boot, before anything else, so a floating input cannot switch a 12 V load
-or trip the camera. The firmware does not use them otherwise. On the wired
-bench GPIO 32 / 33 are ENABLE and EL DIR, so this is not done there.
+boot, right after the stepper ENABLE, so a floating input cannot switch a 12 V load
+or trip the camera. OUT A–D carry the lights and the laser (below); FOCUS /
+SHUTTER are not used otherwise. On the wired bench GPIO 32 / 33 are ENABLE
+and EL DIR, so this is not done there.
+
+### Lights and laser
+
+Four low-side switched loads, active HIGH, off after boot: three flash LEDs
+(cross-polarised to the camera's filter, polarised parallel to it, and a
+neutral one without a polariser) and the line laser. The firmware lights one
+LED at a time (`POST /light`) and switches the laser separately
+(`POST /laser`) — see [API.md](API.md#post-light).
+
+| Signal | `ORBITER_BOARD_WIRED` | `ORBITER_BOARD_SIMPLE` | Notes |
+|--------|----------------------:|-----------------------:|-------|
+| LED, cross-polarised | 18 | 12 (OUT A) | |
+| LED, parallel-polarised | 5 | 2 (OUT B) | |
+| LED, neutral | 17 | 5 (OUT C) | |
+| Laser | 19 | 17 (OUT D) | |
+
+GPIO5 is a strapping pin the ROM toggles at reset, so the LED on it can
+blink once at power-up. The laser is kept off that pin on both boards.
+
+On the wired bench each output needs its own low-side switch: GPIO → base
+resistor → NPN transistor, emitter to GND, load between its supply and the
+collector, and 10 kΩ from the GPIO to GND so the load stays off while the
+pin floats during boot. The ESP32 GND and the load supply's negative must
+be common. A 12 V / 1.2 A flash needs a Darlington or a logic-level MOSFET;
+a 5 V laser module runs from a small-signal NPN.
 
 ### Encoders
 

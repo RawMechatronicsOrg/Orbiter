@@ -19,7 +19,7 @@ From [`firmware/`](../firmware/):
 
 ```bash
 idf.py set-target esp32        # or esp32s3, etc.
-idf.py menuconfig              # set Wi-Fi credentials and board wiring — see below
+idf.py menuconfig              # board wiring, optionally Wi-Fi credentials — see below
 idf.py -p COM3 flash monitor   # COM3 / /dev/ttyUSB0 / whatever your board enumerates as
 ```
 
@@ -29,13 +29,17 @@ Wi-Fi — see [Updating over Wi-Fi](#updating-over-wi-fi).
 After boot you should see:
 
 ```
-I (xxxx) wifi:connected → ip = 192.168.1.42
+I (xxxx) wifi_mgr: joined "HomeNet" — IP 192.168.1.42
 I (xxxx) encoder: init — AS5600(AZ) SDA=22 SCL=23 | AS5600(EL) SDA=4 SCL=16
 I (xxxx) calibration loaded: az_zero=0.000° el_zero=138.296°
-I (xxxx) http: server started on port 80
+I (xxxx) orbiter: HTTP server ready on port 80 (+ /ws/log)
+I (xxxx) orbiter: Orbiter ready (station)
 ```
 
-Write down the IP — the server will need it.
+The device answers at `orbiter.local` (mDNS); write down the IP if your
+network does not resolve that. Without a network it can join, the
+`wifi_mgr` line reads `access point "Orbiter-XXXX" up` instead — see
+[Wi-Fi](#wi-fi).
 
 ## Updating over Wi-Fi
 
@@ -58,9 +62,20 @@ What to know:
   axes are moving (`409`). Full list: [API.md](API.md#post-ota).
 - **Motors.** They are disabled while the image is written. On success the
   device reboots into the new image.
-- **Rollback.** A new image confirms itself once its HTTP server is up. If
-  that does not happen within 120 s, the bootloader boots the previous image.
-  So a build that cannot join Wi-Fi still leaves the device reachable.
+- **Rollback.** A new image confirms itself once it is reachable: its HTTP
+  server is up and it has joined the Wi-Fi network, or it has answered a
+  request. If neither happens within 120 s of boot, the bootloader boots the
+  previous image. So a build that cannot join Wi-Fi still leaves the device
+  on the image that could.
+- **Updating over the access point.** A rig on its own access point
+  ([Wi-Fi](#wi-fi)) takes the update at `http://192.168.4.1/ota`. Raising the
+  access point is not proof that anyone can reach it, so there the new image
+  is confirmed by the first request it answers: join the access point again
+  after the reboot and make a request (`GET /health`) within 120 s of the
+  reboot. The access point can take up to 30 s of that to reappear, while
+  the rig first tries the network it has credentials for. Miss it and the
+  rig is back on the previous image, on the same access point — send the
+  update again.
 - **The first flash must be over USB.** A board that still has the old
   single-app partition table has no second slot: flash it once with
   `idf.py -p COM3 flash`.
@@ -77,25 +92,104 @@ Open `idf.py menuconfig` → **Orbiter Configuration**:
 | Symbol | Purpose | Default |
 |--------|---------|---------|
 | **Board wiring** (choice) | Which stepper pins the firmware drives: `ORBITER_BOARD_WIRED` — the jumper-wire bench; `ORBITER_BOARD_SIMPLE` — the Orbiter-Simple carrier. Pins for both are in [`HARDWARE.md`](HARDWARE.md#steppers-a4988). The encoder pins are the same on both. | `ORBITER_BOARD_WIRED` |
-| `ORBITER_WIFI_SSID` | Your 2.4 GHz Wi-Fi SSID | — (must be set) |
-| `ORBITER_WIFI_PASSWORD` | Wi-Fi password | — (must be set) |
-| `ORBITER_WIFI_MAX_RETRY` | Connect retries before backoff | 10 |
+| `ORBITER_WIFI_SSID` | Build-time Wi-Fi SSID (2.4 GHz), up to 32 bytes. Used while no network is stored on the device. Empty: the image has no network of its own and is set up from a phone. | empty |
+| `ORBITER_WIFI_PASSWORD` | Build-time Wi-Fi password, 8 to 63 characters; empty for an open network | empty |
+| `ORBITER_WIFI_MAX_RETRY` | Quick retries after a failed join before the device raises its access point | 10 |
+| `ORBITER_AP_PASSWORD` | WPA2 password of the device's own access point, 8 to 63 characters | `orbiter-setup` |
 | `ORBITER_EL_MIN_DEG` | Lower limit on EL | -25 |
 | `ORBITER_EL_MAX_DEG` | Upper limit on EL | 90 |
+| `ORBITER_POSE_LOG_HZ` | How often the pose log samples both encoders for [`GET /poses`](API.md#get-poses), 10 to 400 Hz | 200 |
+| `ORBITER_POSE_LOG_LEN` | Samples the pose log keeps, 256 to 2048, 24 bytes of RAM each | 1024 |
 | `ORBITER_AS5600_I2C_TRACE` | Log every I2C register read of both AS5600 sensors at INFO, with retries and error codes. Verbose; rebuild after changing. | off |
 
-The Wi-Fi credentials are baked into the firmware at build time. If you want
-runtime configuration (a captive portal, BLE provisioning, etc.) you'll need
-to add it — out of scope for this kit.
+## Wi-Fi
+
+The device joins a Wi-Fi network as a station. Which one, in this order:
+
+1. **The network stored on the device** — written to NVS by
+   [`POST /wifi`](API.md#post-wifi). It survives reboots and firmware
+   updates; [`POST /wifi/forget`](API.md#post-wififorget) erases it.
+2. **The build-time credentials** from `menuconfig`, if nothing is stored.
+   A device flashed with them behaves as it always did — the credentials
+   are no longer the only way in, though, and a stored network overrides
+   them.
+3. **Neither** — the device has no network to join and goes straight to its
+   access point.
+
+`GET /wifi` reports which of the three is in use (`credentials`), never the
+password.
+
+### The access point
+
+When the station cannot get an address — at boot, or after losing the
+network later — the device raises its own access point:
+
+| | |
+|---|---|
+| Name | `Orbiter-XXXX`, the last two bytes of the MAC (`mac` in `/health`) |
+| Security | WPA2, password `ORBITER_AP_PASSWORD` (default `orbiter-setup`) |
+| Address | `http://192.168.4.1`, also `orbiter.local` |
+| API | The same HTTP API and mDNS records as on a network |
+
+"Cannot get an address" means the first attempt and
+`ORBITER_WIFI_MAX_RETRY` quick retries (10 by default) have failed, or 30 s
+have passed without an address — whichever comes first. With the access
+point up, the station is tried again every 30 s — each try takes the radio
+off the access point for a couple of seconds, so it is skipped while a
+device is connected to the access point. Once the station has joined, the
+access point goes down.
+
+So a router that is slow to boot, or drops out for a minute, makes
+`Orbiter-XXXX` appear for a while; it goes away by itself. A rig can also be
+driven over its access point for a whole session, away from any network —
+and a device left connected to the access point keeps the rig there, even
+when the network is back.
+
+The access point answers one question only: did the rig get an address. A
+network that gives it one but keeps clients apart (a guest network with
+client isolation) leaves the rig joined and out of reach, with no access
+point. Take it off that network by making the network unavailable to it —
+out of range, or switched off — and the access point comes up.
+
+> **Whoever joins the access point has the whole API** — motors, laser,
+> firmware update — as does anyone on your Wi-Fi network: the API has no
+> authentication. The default access point password is in this document, so
+> set your own `ORBITER_AP_PASSWORD` on a rig that leaves the bench.
+
+### Setting up from a phone
+
+For a rig whose owner has no computer — or a rig moved to another network:
+
+1. Power the rig. With no network it can join, `Orbiter-XXXX` appears in
+   about half a minute (at once on an image built without credentials).
+2. Join `Orbiter-XXXX` from the phone with the access point password. The
+   network has no internet: tell the phone to stay connected (an Android app
+   must bind its requests to that network, or they leave over mobile data).
+3. `GET http://192.168.4.1/health` — the rig answers; `wifi_mode` is `ap`.
+4. `POST http://192.168.4.1/wifi` with `{"ssid": "...", "password": "..."}`.
+   The rig stores the network, answers `200` and reboots; the access point
+   disappears.
+5. Put the phone back on that network and find the rig by mDNS
+   (`_orbiter._tcp`, `orbiter.local`). `GET /wifi` shows `mode: "station"`.
+6. If the rig does not show up within a minute, the network was wrong:
+   `Orbiter-XXXX` is back. Join it and repeat from step 4.
+
+A rig that is already on a network moves to another one the same way,
+without the access point: `POST /wifi` over the current network.
+
+The stored network sits in NVS in plain text, as the build-time one sits in
+the image; flash encryption is not enabled in this kit.
 
 > **2.4 GHz only.** The ESP32 radio doesn't support 5 GHz. If your router
 > exposes both bands under split SSIDs (`<name>` and `5G-<name>`), pick the
-> 2.4 GHz one — `idf.py monitor` will otherwise loop on
-> `wifi: 10 retries exhausted` even though the password is correct.
+> 2.4 GHz one — otherwise `idf.py monitor` shows
+> `wifi_mgr: join retry 10/10` and then the access point, even though the
+> password is correct.
 
 > **Don't put Wi-Fi credentials into source control.** Set them via
-> `menuconfig` (which writes `sdkconfig`, gitignored by default) or pass
-> them on the build command line: `idf.py -DCONFIG_ORBITER_WIFI_SSID=... build`.
+> `menuconfig` (which writes `sdkconfig`, gitignored by default), pass them
+> on the build command line (`idf.py -DCONFIG_ORBITER_WIFI_SSID=... build`),
+> or leave them out of the build and send them with `POST /wifi`.
 
 ## First-run encoder calibration
 
@@ -124,6 +218,116 @@ sign on the rig: raise the arm and `el` in `GET /state` must increase. The
 firmware expects the EL sensor's raw reading to *decrease* as the arm rises
 and negates it; an AS5600 reverses with its DIR strap and the magnet side
 (see `el_user_from_raw` in [`motion.c`](../firmware/main/motion.c)).
+
+## What is on after boot
+
+Nothing. The first thing `app_main` does, before NVS, Wi-Fi or anything
+else, is switch off everything that can draw power or point a beam:
+
+1. **Stepper drivers** — the shared ENABLE pin (active LOW) is driven to its
+   inactive level, HIGH, on both board wirings. The level is written to the
+   output latch before the pad is made an output, so the pin goes from
+   floating straight to HIGH and is never driven LOW on the way.
+2. **Carrier outputs** (Orbiter-Simple only) — OUT A–D and the DSLR remote
+   lines are driven low.
+3. **Lights and laser** — all four outputs are driven low.
+
+They stay that way through the Wi-Fi join (up to 30 s) and until a client
+asks: the drivers when it enables the motors or starts any motion (a move, a
+spin, a jog, a motor calibration), the lights and the laser on `POST /light`
+and `POST /laser`. The steppers are free to turn by hand until then.
+
+What the firmware cannot cover is the time before it runs: from reset until
+`app_main` the ESP32 pins float, and an A4988 carrier with ENABLE left
+unconnected is enabled. If the motors must not hold even for that moment,
+fit a pull-up on ENABLE — see [HARDWARE.md](HARDWARE.md#steppers-a4988).
+
+## Two clients at once
+
+A phone app and the server can both talk to the rig. Three things keep that
+orderly, all described in [API.md](API.md#control-lease):
+
+- **The control lease.** One client claims it and renews it every few
+  seconds; while it is held, requests that move, switch on, store or reboot
+  must carry its owner in the `X-Orbiter-Owner` header. A client that does
+  not use the lease at all sees no difference while nobody holds it.
+- **Stopping is never refused.** `POST /stop` halts a move, both spins, a
+  jog and a motor calibration, from any client, lease or not. Switching the
+  lights, the laser and the motors off is never refused either.
+- **A dead holder is noticed.** If the lease is not renewed in time, the
+  firmware stops both spins and switches the lights and the laser off. A
+  move in flight is left to finish.
+
+## The pose log
+
+A laser sweep films the table while it turns and needs, for every video
+frame, where the table and the arm were when the frame was exposed. The
+phone cannot ask at that moment, so the rig keeps a record: a sampler task
+([`main/pose_sampler.c`](../firmware/main/pose_sampler.c)) reads both
+encoders `ORBITER_POSE_LOG_HZ` times a second (200) into a ring of
+`ORBITER_POSE_LOG_LEN` samples (1024, about 5 s), each stamped with the ESP
+time in the middle of its two reads. The rig's events — laser, light, spins
+— are kept beside it with the microsecond their output switched. The phone
+collects both with [`GET /poses`](API.md#get-poses) about every 100 ms;
+[SWEEP.md](SWEEP.md) has the contract and how the two clocks are tied
+together.
+
+The sampler shares the encoder bus with the pose stream, closed-loop moves
+and `/state`, and keeps to the rules that came out of the incident described
+above `pose_tick_task` in [`motion.c`](../firmware/main/motion.c), where a pose
+task holding the bus starved the HTTP handlers:
+
+- **It never waits long for the bus.** One scheduler tick at most; if the bus
+  is still busy, that sample is skipped, never made up. Its own time stamp
+  makes the gap harmless.
+- **It never catches up.** An esp_timer ticks it (the 100 Hz scheduler tick
+  cannot time 5 ms), and a tick that arrives while a sample is being taken is
+  dropped, so a sampler that falls behind loses rate instead of reading back
+  to back.
+- **It rests after a reading that was no use** — a read failed, or the pair
+  took longer than 4 ms: ten times as long as that reading held the bus,
+  and from the second in a row at least a backoff doubling from 10 ms to 1 s.
+  The AS5600 driver retries each transaction three times with a 30 ms
+  timeout, so one reading can hold the bus 90 ms and still succeed, or
+  270 ms per axis and fail; the rest keeps the sampler's share of the bus
+  under a tenth whatever the bus does, and the moves and `/state`, which
+  wait for it without a timeout, are never stalled behind it.
+
+It runs at priority 6, above httpd and the motion runner (5): every I2C
+transaction blocks it, and at a lower priority it would resume only when
+httpd let go of the CPU, stretching the time between the AZ and the EL read
+that the one stamp has to cover. A sample whose reads took longer than 4 ms
+is dropped. At 200 Hz the sampler holds the bus about 1 ms in every 5.
+
+Every reply carries a `boot` id, a random number drawn when the sampler
+starts, so a client can tell a restarted rig from the one it was following
+even when the new log has already counted past where it was.
+
+The ring costs 24 bytes a sample in static RAM (24 KB at the default), the
+task 4 KB of stack.
+
+## Host tests
+
+The control lease's state machine ([`main/lease.c`](../firmware/main/lease.c))
+and the pose log's ring ([`main/pose_log.c`](../firmware/main/pose_log.c)) are
+plain C with the time passed in, so they run on the build machine:
+
+```bash
+cd firmware/main/host_tests
+gcc -fsanitize=address,undefined -I.. lease_test.c ../lease.c -o lease_test && ./lease_test
+gcc -fsanitize=address,undefined -I.. pose_log_test.c ../pose_log.c -o pose_log_test && ./pose_log_test
+python route_policy.py
+```
+
+(`cl /fsanitize=address /I.. lease_test.c ..\lease.c` with MSVC, and the same
+for `pose_log_test.c`.) `lease_test` covers claim, renewal, conflict, forced
+takeover, release, expiry and the owner check; `pose_log_test` covers the pose
+log's ring ([`main/pose_log.c`](../firmware/main/pose_log.c)): sequence numbers
+across the wrap, the `after`/`max` query and the reply's JSON, piece by piece
+and put together in chunks; `route_policy.py` reads the route table and the
+handlers and checks that every route is behind the lease exactly as
+[API.md](API.md#the-x-orbiter-owner-header) lists it, and that no stop or
+switch-off path can be refused. None of them is part of the firmware build.
 
 ## Building without a board
 
@@ -158,5 +362,9 @@ own `DIR` pin, on the sensor board, must be strapped to GND — a floating
 - No SD card / no on-device storage of photos. The server holds the data.
 - No on-device web UI. The server provides that.
 
+- No authentication. Anyone who can reach the HTTP API can drive the rig;
+  the [control lease](API.md#control-lease) keeps two cooperating clients
+  out of each other's way, it does not keep a stranger out.
+
 If any of these matter for your application, the source is small enough
-(~1500 lines C) that bolting them on is reasonable.
+(about 7 000 lines of C) that bolting them on is reasonable.
