@@ -67,6 +67,14 @@ docker run --rm -p 8000:8000 \
 | `GET`  | `/firmware/encoder` | The firmware's `GET /test/encoder`, proxied. |
 | `GET`  | `/firmware/motor` | The firmware's `GET /motor/calibration` (motor self-calibration run + per-axis results), proxied and mirrored into `model.motor_cal`. |
 | `POST` | `/firmware/ota` | Body = `firmware/build/orbiter.bin`, streamed to the firmware's `POST /ota`; its status is relayed. |
+| `GET`  | `/host/sessions` | Host API: phone sessions uploaded to this server (see `docs/HOST_API.md`). |
+| `POST` | `/host/sessions` | Open a session from the phone's `session.json`. |
+| `GET`  | `/host/sessions/{id}` | What has arrived, for resuming an upload. |
+| `POST` | `/host/sessions/{id}/photos` | Add one photograph and its `photos.jsonl` row. |
+| `PUT`  | `/host/sessions/{id}/clouds/{laser.ply\|scan.ply}` | Replace a point cloud snapshot. |
+| `POST` | `/host/sessions/{id}/finish` | Seal the session. |
+| `GET`  | `/host/sessions/{id}/rows?after=N` | The session's `photos.jsonl` rows from number N on — the UI's capture monitor. |
+| `GET`  | `/host/sessions/{id}/photos/{name}[/thumb]` | A stored photograph, or a 320 px thumbnail of it. |
 | `GET`  | `/command` | The command names the server accepts. |
 | `POST` | `/command/{name}` | Run a command over HTTP (same handlers as the WS channel). `409` when the rig's control lease is held by another client. |
 | `WS`   | `/ws/scene` | Scene + model diffs, command channel. |
@@ -75,10 +83,14 @@ docker run --rm -p 8000:8000 \
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `ORBITER_STORAGE_DIR` | `./data` | Root for `scans/` + `captures/`. |
+| `ORBITER_STORAGE_DIR` | `./data` | Root for `scans/` + `captures/` + `sessions/` (host API). |
 | `ORBITER_ESP_IP` | `orbiter.local` | ESP32 firmware host (mDNS auto-discovery or the UI override it). |
 | `ORBITER_CAMERA_URL` | empty | The phone, `http://phone-ip:8080`: a CameraStreamer capture node (recognised automatically) or IP Webcam. |
 | `ORBITER_PORT` | `8000` | Bound port. |
+| `ORBITER_HOST_TOKEN` | empty | Bearer token demanded on every `/host` route; empty = none. |
+| `ORBITER_HOST_MAX_PHOTO_BYTES` | `33554432` | Largest JPEG the host API takes. |
+| `ORBITER_HOST_MAX_CLOUD_BYTES` | `536870912` | Largest point cloud the host API takes. |
+| `ORBITER_HOST_MAX_JSON_BYTES` | `1048576` | Largest `session.json` / row the host API takes. |
 | `ORBITER_SCAN_MOVE_SETTLE_S` | `0.8` | Scan loop: pause between a move finishing and the first photo at that point (the geometry calibration's settle time). |
 | `ORBITER_SCAN_LIGHT_SETTLE_S` | `0.4` | Scan loop: pause between switching a rig light or the laser and the photo taken under it. Raise it for a camera on auto exposure. |
 | `ORBITER_CORS_ORIGINS` | localhost:5173/5174 | Comma-separated allowed origins. |

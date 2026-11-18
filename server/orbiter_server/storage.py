@@ -72,21 +72,27 @@ _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_S = 0.05
 
 
+def replace_atomic(tmp: str | Path, path: Path) -> None:
+    """Rename ``tmp`` over ``path``: one replace at a time in this process,
+    retried while Windows refuses it for a moment (see the constants above)."""
+    with _replace_lock:
+        for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == _REPLACE_ATTEMPTS:
+                    raise
+                time.sleep(_REPLACE_BACKOFF_S * attempt)
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".manifest.", suffix=".json", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
-        with _replace_lock:
-            for attempt in range(1, _REPLACE_ATTEMPTS + 1):
-                try:
-                    os.replace(tmp, path)
-                    break
-                except PermissionError:
-                    if attempt == _REPLACE_ATTEMPTS:
-                        raise
-                    time.sleep(_REPLACE_BACKOFF_S * attempt)
+        replace_atomic(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)

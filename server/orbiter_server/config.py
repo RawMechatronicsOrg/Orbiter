@@ -54,6 +54,16 @@ class Settings(BaseSettings):
     scan_move_settle_s: float = 0.8
     scan_light_settle_s: float = 0.4
 
+    # Host API (routes/host.py, docs/HOST_API.md): phone sessions uploaded
+    # into {storage_dir}/sessions/. These routes take files from the network,
+    # so every body is capped and a bearer token can be demanded.
+    # Empty token = no authentication (a LAN the owner trusts); set
+    # ORBITER_HOST_TOKEN and every /host route wants `Authorization: Bearer`.
+    host_token: str = ""
+    host_max_photo_bytes: int = 32 * 1024 * 1024    # one JPEG
+    host_max_cloud_bytes: int = 512 * 1024 * 1024   # laser.ply / scan.ply
+    host_max_json_bytes: int = 1024 * 1024          # session.json, one row
+
     model_config = SettingsConfigDict(
         env_prefix="ORBITER_",
         env_file=".env",
@@ -71,6 +81,11 @@ class Settings(BaseSettings):
     @property
     def captures_dir(self) -> Path:
         return self.storage_dir / "captures"
+
+    @property
+    def sessions_dir(self) -> Path:
+        """Phone sessions taken in by the host API (session_store.py)."""
+        return self.storage_dir / "sessions"
 
 
 settings = Settings()
