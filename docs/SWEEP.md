@@ -375,3 +375,266 @@ machine, plane and scene, a table turning at 15 deg/s with an 18 ms readout,
 noisy clock exchanges with drift, encoder counts quantised to 0.088 deg. The
 points come back on their surfaces to 0.1 mm (95th percentile); without the
 rolling-shutter correction they do not.
+
+## Scan with sweeps
+
+The stop-and-shoot scan and the laser sweep in one scan. The server runs it
+(`scan_task`), as it runs every scan: at each stop of the ring grid the
+capture node takes the plan's photographs (neutral, cross, parallel, laser),
+and every move from one stop to the next along a ring is a sweep — the table
+turns at the sweep speed with the laser on while the capture node films. The
+result is one scan: its photographs as always, plus `sweep/`.
+
+Why both. The photographs give COLMAP texture and dense points, and each
+stop's photograph gives a pose from the tiles (~1 mm) at a known encoder
+angle. The sweep gives 100x the laser profiles. Its poses come from the
+machine model (1-2 mm off between rings), and the stops on either side of a
+sweep say how far off the model is there: processing corrects the sweep's
+poses by the error measured at the stops. The laser photograph at each stop
+is a full-resolution, uncompressed copy of a profile the film also holds, the
+check that the video does not smear the line.
+
+### The run
+
+The plan is the discrete plan (rings x azimuth step, actions per stop) plus
+`sweep`: `{"speed_deg_s": 3.0, "light": "off", "chunk_s": 5, "fps": 30,
+"bitrate": 80000000, "bitrate_mode": "vbr", "exposure_ns": null, "iso": null,
+"lead_deg": null}` (`exposure_ns`, `iso` null: the node's locked photo
+profile; `lead_deg` null: the speed times 0.15 s, below). The speed is at most
+30 deg/s; the video settings have the node's limits (`chunk_s` 1-60, `fps`
+1-120, `bitrate` 1e6-1e9, an exposure that fits a frame). A plan without
+`sweep` is a stop-and-shoot scan, as before.
+
+Before anything moves the scan is refused when the camera is not a capture
+node that lists `record` in its `/capabilities`, when the rig reports no
+laser, or no light of `sweep.light`.
+
+1. Open a recording on the capture node (`POST /record/open`, below) with the
+   rig's address, before the scan is created and before anything moves: a
+   node that will not film refuses the scan here, with its reason, at no
+   cost. The node starts polling the rig's `GET /poses` and keeps doing so
+   until the recording is closed, so the clock fit sees the whole scan.
+2. Lights off, laser off, as for any plan that lights its own photographs.
+3. For each stop of the path, in path order:
+   - Arrive. From the stop the rig stands on (the previous one on the same
+     ring, or the previous ring's last stop): a sweep (below). The first stop
+     of the scan, and a stop after one the rig did not reach: a move.
+   - The closed-loop move onto the stop (exact position), settle, take the
+     plan's photographs, as a scan always does. No still is asked for while
+     the node films.
+4. After the last stop: one more sweep from it to the ring's first stop plus
+   360 deg, so the last ring is closed too.
+5. Close the recording (`POST /record/close`), fetch the rest of its files
+   into the scan's `sweep/`, write the manifest.
+
+A sweep from stop A (az_a, el_a) to stop B (az_b, el_b):
+- lights as `sweep.light` (off by default), laser on, `POST /record/start`
+  (it returns once the first frame is in the film);
+- spin AZ in the direction that increases the azimuth at the step rate for
+  `speed_deg_s` (the AZ steps per degree the server keeps: measured by the
+  motor calibration, the gear ratio's 62.2 until then, so 3 deg/s is
+  187 Hz), until the logged azimuth has advanced to `az_b` (unwrapped, so
+  338 -> 372 crosses 360) less `lead_deg`, the pose stream's latency at the
+  sweep speed. The direction is found on the first sweep: it spins `cw` and
+  watches the azimuth move 0.5 deg; the wrong way, it stops and spins `ccw`.
+  It is kept for the scan and recorded (`sweep.direction`);
+- a sweep that leaves a ring goes on at least to that ring's first stop plus
+  360 deg, so every ring is closed, not only the last: off a staggered ring
+  the next ring's first stop comes before that, and the move onto it comes
+  back;
+- `POST /spin/stop`, `POST /record/stop`, laser off, the sweep's light off
+  (so it is not in the next photograph);
+- the closed-loop move onto B then puts the rig exactly on the stop; on a
+  ring change it is also the EL move, at az_b, with the laser off and
+  nothing filmed.
+
+A sweep that has not arrived after twice the time it should take plus 5 s is
+stopped (spin, film, laser and light) and recorded as `timeout`; one that
+fails otherwise as `failed`. Either only loses that sweep's laser data: the
+scan goes on to B with the closed-loop move, and a failed first sweep leaves
+the direction to the next one. Stop, a take-over of the rig or a server
+shutdown during a sweep ends it as `stopped` the same way. However the scan
+ends, the spin is stopped, the laser and the light are off, the recording is
+closed, the photographs taken are stored, then the rest of the recording's
+files are fetched, and the control lease is given back. A `/record/stop` or
+`/record/close` that gets no answer is tried three times, 2 s apart (a stop
+again once the laser is off); a recording that still could not be closed is
+in the manifest (`sweep.closed.error`) and told to the operator, and the node
+closes it itself after 60 s without the server. A server shutting down has
+15 s for all this: it closes the recording and stores the photographs, and
+leaves the files not fetched yet on the node (`sweep.fetch_error` says so).
+Each sweep is logged in the manifest (`sweep.segments`).
+
+### Capture node: recording
+
+On the capture node's HTTP port, next to `/shots`. A recording belongs to one
+scan; while it is open the node also answers `/shots` as before. Stills are
+taken between the sweeps, not while filming: a still, a lock, a profile
+change or an unlock asked for while it films is a `409`. The node says it can
+record in `/capabilities`: `"record": {"version", "routes", "idle_close_s",
+"files"}`; `/status` carries the open recording as `recording`. A phone that
+cannot film on the sensor clock (below Android 13, its camera's timestamp
+source `REALTIME`) lists no `record`, and its `/record` routes answer `503`
+with that reason; the server puts it in its refusal of the scan.
+
+- `POST /record/open` `{"rec_id", "rig": "192.168.0.148", "chunk_s", "fps",
+  "bitrate", "bitrate_mode"?, "exposure_ns"?, "iso"?}` — prepares the video
+  path (encoder on the locked camera, same lens, focus and white balance as
+  the stills; exposure and ISO from the body when given, else the locked
+  profile's), starts the pose logger against the rig. Opening the recording
+  that is open again is answered as it is. The camera session is rebuilt, so
+  a white balance only frozen where the metering left it (`auto_locked`)
+  would be lost: refused. Without `exposure_ns`, a locked still exposure
+  longer than one frame (1e9 / `fps` ns) does not fit the film: `409` "send
+  exposure_ns (and iso) for the film".
+- `POST /record/start` `{"rec_id"}` — starts filming: a new chunk begins with
+  a key frame. Returns once the first frame is in the film (`503` after 3 s).
+- `POST /record/stop` `{"rec_id"}` — stops filming at the next frame; the open
+  chunk is closed and renamed into place. Chunks are numbered through the
+  whole recording, so a stop/start pair simply ends one chunk and begins the
+  next.
+- `POST /record/close` `{"rec_id"}` — stops filming if needed, closes the last
+  rig segment, writes `run.json`, stops the pose logger. Idempotent; without
+  `rec_id` it closes the open recording.
+- `GET /record/{rec_id}` — the recording: `{"rec_id", "state":
+  "open|filming|closed", "files": [{"name", "size", "sha256"}], "camera":
+  {...}, "rig": {"address", "pose_hz", "polls", "samples", "reboots",
+  "last_error", "last_delay_ns"}, "frames", "chunks", "physical_ids",
+  "error"}`, plus `outcome` and `reason` once closed. Every `/record` call
+  answers this; the answer to `close`, and every one after it, carries the
+  final figures (the server keeps them in the manifest).
+- `GET /record/{rec_id}/files/{name}` — one file, byte for byte, its SHA-256
+  in `X-File-Sha256`.
+- `DELETE /record/{rec_id}/files/{name}` — the server has stored it; the node
+  may free it. A file is only ever deleted this way.
+
+`start`, `stop` and `close` take the `rec_id`; another one than the recording
+open is a `409`. The server always sends it. Errors are `{"error": "..."}`:
+`400` a bad body; `409` another recording is open, the id exists, no locked
+profile, a white balance not set by hand, a locked exposure longer than a
+frame with no `exposure_ns`, a rig without `capabilities.poses`, something
+asked for while filming; `502` the rig does not answer; `503` the camera
+cannot do it (also "cannot film next to full-size stills" on a phone that
+cannot, and a phone that cannot film on the sensor clock); `507` no storage;
+`404` a node that cannot record at all. The server passes the node's message
+on to the operator; a refusal of `open` refuses the scan before anything
+moves.
+
+Files and their formats are exactly those of a phone sweep above
+(`video_NNNN.mp4` + `.json`, `rig_NNNN.jsonl`, `run.json`); `run.json` also
+lists each stretch filmed, `film: [{"t_start_ns", "t_end_ns"}]`. Stills keep
+their shot records, whose `sensor_timestamp_ns` is on the same clock as the
+frames. Recordings survive a restart of the node and are then served as
+closed.
+
+If the node gets no `/record` or `/shots` request for 60 s (`idle_close_s`;
+`/status` does not count) it stops filming and closes, as `failed` with the
+reason in `run.json`; the rig's lease expiry already stops the spin and the
+laser. While its recording is open the server asks `GET /record/{rec_id}`
+every 3 s, through long sweeps and long moves alike, which keeps it alive;
+after a close that did not go through it still fetches the files, and once it
+stops asking the node's own idle close is the last resort.
+
+### Fetching the files
+
+While the scan runs the server asks `GET /record/{rec_id}` every 3 s and
+fetches each file it lists that is not in the scan yet, one transfer at a
+time (in turn with the photographs' transfers): streamed to `.<name>.part`
+in `sweep/`, checked against `X-File-Sha256` and against the size and SHA-256
+the node lists, written to the disk (`fsync`), renamed into place (and the
+directory synced, on POSIX), and only then `DELETE`d on the node — a power
+cut never leaves a file of zeros where the node's copy is gone. A damaged
+transfer is fetched again (three tries a pass) and never stored; a file
+already in `sweep/` with the listed size and SHA-256 is only deleted on the
+node (the answer to an earlier delete was lost). After the close and once
+the photographs are stored, the rest is fetched the same way (up to three
+passes, 2 s apart). A file that never arrived intact stays on the node and is
+named in the manifest (`sweep.left_on_node`); a file is never lost because
+the scan ended.
+
+### The scan on disk
+
+```
+scans/<scan_id>/manifest.json     as always, plus "sweep": {plan, camera, segments, files, ...}
+scans/<scan_id>/sweep/...         the node's files, as fetched
+captures/<capture_id>/...         the photographs, as always
+```
+
+`sweep`: `{"rec_id", "plan", "step_hz", "lead_deg", "camera", "rig",
+"direction", "segments", "files": [{"name", "size", "sha256"}], "closed":
+{"state", "outcome", "reason", "frames", "chunks", "physical_ids", "error"},
+"left_on_node", "fetch_error"}` (`camera` and `rig` as the node answered the
+close, its final statistics; `closed` from the same answer, or `{"error"}`
+when the close did not go through).
+
+`sweep.segments`: `[{"from": i, "to": j, "el_deg", "az_from_deg",
+"az_to_deg", "turned_deg", "started", "ended", "outcome", "direction",
+"error"?}]`: `az_from_deg` the azimuth the sweep started at, `az_to_deg` its
+target unwrapped from there (above 360 when it crosses 360), `turned_deg` how
+far the azimuth turned, `outcome` `done`, `timeout`, `failed` or `stopped`;
+the closing sweep's `to` is its ring's first stop (server wall-clock times,
+for reading the run only).
+
+### Processing
+
+`orbiter-sweep` takes a scan directory (`{storage}/scans/<id>`, its
+photographs found in `{storage}/captures/`) as it takes a phone session:
+
+    orbiter-sweep <scan_dir> --calibration <run_dir> --out <dir>
+                  [--colmap <fused.ply>] [--no-stop-correction] [--voxel 0.25]
+
+1. **Stops** (`native/orbiter_native/sweepstops.py`): each stop's pose from
+   the tiles in its neutral photograph (the run's `map.json`), and its
+   machine-model pose from the encoder angles in its capture record. Their
+   difference `C = T_tiles . T_model^-1` is interpolated per ring over
+   azimuth (linearly, the ring closed; a ring needs three stops with a tile
+   pose) and applied to every sweep frame: `T = C(az) . T_model(az, el)`. The
+   report's `stops` block is a leave-one-out check: each stop predicted from
+   the others of its ring, against its own tile pose.
+2. **Laser cloud** as for a sweep, with the corrected poses (also in the
+   laser-plane solve). Every point keeps the camera centre that saw it.
+3. **COLMAP dense** from the cross photographs with their stop poses
+   (`colmap/`), as for the stop-and-shoot scans.
+4. **Merge** (`sweepmerge.py`, `--colmap`): only the laser points over the
+   object go in — above the tiles by 1.5 mm and inside the outline of
+   COLMAP's object cloud seen along the turntable axis, grown by 3 mm (the
+   object cloud was cut by its masks; the laser also sees tiles, rim and
+   strays, and Poisson would build them). They are averaged into `--voxel`
+   voxels, with PCA normals turned towards their cameras; every COLMAP point
+   more than 1 mm from a laser point is added, the rest dropped — where both
+   measured, the laser wins. `merged_map_mm.ply` has the layout
+   of COLMAP's fused cloud (x y z nx ny nz red green blue), so the Poisson
+   and texture stages take it as they take that cloud.
+5. **Poisson and texture** from the cross photographs: the 2026-11-16 mesh
+   stage, not yet in the repository (`.omc/artifacts/pipeline/mesh/`).
+
+Measured on the 2026-11-16 shell_inside scan (62 stops, 5 rings, its laser
+photographs standing in for sweep frames), against run 20261116-025420:
+
+| | machine model | corrected by the other stops |
+|---|---|---|
+| camera vs the stop's tile pose, median / max | 1.79 / 5.52 mm, 0.34 deg | 0.80 / 1.65 mm, 0.15 deg |
+| laser points on bare tiles vs the tile planes, median | 0.63 mm | 0.51 mm |
+
+Poisson (the 2026-11-16 mesh stage, depth 10, trim 5 mm) on COLMAP alone vs
+COLMAP merged with those 62 laser profiles (48 600 laser voxels over the
+object):
+
+| | COLMAP | COLMAP + laser |
+|---|---|---|
+| boundary edges (holes) | 1922 | 1209 |
+| measured side within 1 mm / 2 mm of the cloud | 73.0 / 85.1 % | 73.9 / 88.3 % |
+| measured side bridged over 2 mm | 14.9 % | 11.7 % |
+| area | 78 400 mm2 | 90 700 mm2 (the wall panels that were holes) |
+
+Two things mattered: the crop to the object (without it the laser's tiles
+and rim went in and the area grew to 118 000 mm2), and a crop measured from
+each point's own tile with normals from a wide enough neighbourhood — the
+first cropped merge (one table height, normals from 16 voxel neighbours)
+still lost ground: 70 % within 1 mm, 1664 boundary edges. A sweep brings ~60x the profiles to average; a laser mounted farther
+from the camera than 62 mm would cut the noise itself.
+
+The leave-one-out doubles the gap round the stop it leaves out; a sweep frame
+is never more than half a step from a stop. 0.51 mm is the laser's own noise
+on bare tiles with the tiles' own poses (0.55 mm, 2026-11-16): between the
+stops the sweep's poses come out as good as the stops'.
