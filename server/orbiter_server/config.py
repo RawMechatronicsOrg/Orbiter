@@ -62,6 +62,10 @@ class Settings(BaseSettings):
     host_token: str = ""
     host_max_photo_bytes: int = 32 * 1024 * 1024    # one JPEG
     host_max_cloud_bytes: int = 512 * 1024 * 1024   # laser.ply / scan.ply
+    host_max_sweep_bytes: int = 512 * 1024 * 1024   # one video chunk of sweep/ (docs/SWEEP.md)
+    # The rest of sweep/ (sidecars, rig logs, run.json) is parsed in memory to
+    # be checked: a 5 s sidecar is ~20 KB, a rig log segment ~100 KB.
+    host_max_sweep_json_bytes: int = 16 * 1024 * 1024
     host_max_json_bytes: int = 1024 * 1024          # session.json, one row
 
     model_config = SettingsConfigDict(

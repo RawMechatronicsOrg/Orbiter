@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +146,7 @@ def test_a_session_uploaded_photo_by_photo(client: TestClient, root: Path) -> No
         "photo_bytes": sum(len(jpeg(n)) for n in (1, 2, 3)),
         "unlisted_files": 0,
         "clouds": {"laser.ply": len(PLY), "scan.ply": len(PLY)},
+        "sweep": 0, "sweep_bytes": 0,
     }
     assert json.loads((root / SID / "finished.json").read_text("utf-8")) == marker
 
@@ -162,7 +165,7 @@ def test_a_session_uploaded_photo_by_photo(client: TestClient, root: Path) -> No
 
     assert client.get("/host/sessions").json() == [
         {"session_id": SID, "started_utc": "2026-11-15T10:15:00Z",
-         "photos": 3, "finished": True}]
+         "photos": 3, "sweep": 0, "finished": True}]
 
 
 def test_unknown_row_fields_survive_untouched(client: TestClient, root: Path) -> None:
@@ -303,7 +306,10 @@ def test_the_same_photo_sent_from_many_requests_at_once_is_stored_once(
 def test_finish_clears_uploads_that_never_completed(client: TestClient, root: Path) -> None:
     create(client)
     send(client, row(1), jpeg(1))
-    (root / SID / ".upload-0123456789abcdef.part").write_bytes(b"half a cloud")
+    stale = root / SID / ".upload-0123456789abcdef.part"
+    stale.write_bytes(b"half a cloud")
+    hour_ago = time.time() - 3600   # untouched since: no upload is writing it
+    os.utime(stale, (hour_ago, hour_ago))
     assert client.post(f"/host/sessions/{SID}/finish").status_code == 200
     assert tree(root / SID) == {
         "session.json", "photos.jsonl", "finished.json", "photos/left_0001.jpg"}

@@ -17,6 +17,7 @@ it under its own cap, after the router's token check has passed.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 from contextlib import contextmanager
 from collections.abc import Iterator
@@ -102,7 +103,8 @@ async def _body(request: Request, cap: int) -> bytes:
 
 @router.get("")
 def list_sessions() -> list[dict]:
-    """Every session on the host: id, start, row count, finished or not."""
+    """Every session on the host: id, start, row count, sweep file count,
+    finished or not."""
     return session_store.list_sessions()
 
 
@@ -122,7 +124,8 @@ async def create_session(request: Request, response: Response) -> dict:
 @router.get("/{session_id}")
 def session_status(session_id: str) -> dict:
     """What has arrived, so the phone can resume: the photographs listed,
-    the clouds with their sizes, and whether the session is finished."""
+    the clouds and sweep files with their sizes, and whether the session is
+    finished."""
     with _http_errors():
         return session_store.status(session_id)
 
@@ -154,6 +157,20 @@ def get_photo_thumb(session_id: str, name: str) -> Response:
     with _http_errors():
         data = session_store.thumbnail(session_id, name)
     return Response(content=data, media_type="image/jpeg", headers=_PHOTO_CACHE)
+
+
+#: What a stored sweep file is served as, by its extension.
+_SWEEP_TYPES = {".mp4": "video/mp4", ".json": "application/json",
+                ".jsonl": "application/x-ndjson"}
+
+
+@router.get("/{session_id}/sweep/{name}")
+def get_sweep_file(session_id: str, name: str) -> FileResponse:
+    """A stored sweep file, byte for byte. Never changes once stored, like a
+    photograph."""
+    with _http_errors():
+        path = session_store.sweep_path(session_id, name)
+    return FileResponse(path, media_type=_SWEEP_TYPES[path.suffix], headers=_PHOTO_CACHE)
 
 
 @router.post("/{session_id}/photos")
@@ -215,18 +232,61 @@ async def put_cloud(session_id: str, name: str, request: Request) -> dict:
     return {"file": name, "size": size}
 
 
+@router.put("/{session_id}/sweep/{name}")
+async def put_sweep_file(session_id: str, name: str, request: Request,
+                         response: Response) -> dict:
+    """Store one file of the session's `sweep/` (docs/SWEEP.md): a video
+    chunk, its frame sidecar, a rig log segment or `run.json`. Body: the raw
+    file, application/octet-stream, with a Content-Length. 201 when stored,
+    200 when the same bytes were already here, 409 when the name holds other
+    bytes or the session is finished without this file."""
+    _require_type(request, "application/octet-stream")
+    # A video chunk is only looked at for its signature; everything else is
+    # parsed in memory, so it gets a cap of its own, far below the video's.
+    cap = (settings.host_max_sweep_bytes if name.endswith(".mp4")
+           else settings.host_max_sweep_json_bytes)
+    # Like a photograph: a body that does not say how long it is, or says it
+    # beside a Transfer-Encoding, is not read.
+    if (_declared_length(request, cap) is None
+            or "transfer-encoding" in request.headers):
+        raise HTTPException(
+            status_code=411,
+            detail="Content-Length is required, without a Transfer-Encoding")
+    with _http_errors():
+        tmp = session_store.sweep_upload_path(session_id, name)
+    # What arrived, so a re-send is compared with the stored file without
+    # needing the temp file again.
+    digest, size = hashlib.sha256(), 0
+    try:
+        with tmp.open("wb") as f:
+            async for chunk in _chunks(request, cap):
+                await asyncio.to_thread(f.write, chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        with _http_errors():
+            result, stored = await asyncio.to_thread(
+                session_store.put_sweep, session_id, name, tmp, size, digest.digest())
+    finally:
+        tmp.unlink(missing_ok=True)
+    response.status_code = 201 if stored else 200
+    return {**result, "stored": stored}
+
+
 @router.post("/{session_id}/finish")
 async def finish_session(session_id: str, request: Request) -> dict:
     """Seal the session and return its `finished.json`. Optional JSON body
-    `{"photos": N}`: the number of photographs the phone holds — a different
-    number on the host is a 409 and nothing is sealed."""
+    `{"photos": N, "sweep": M}`, each optional: the number of photographs
+    and of sweep files the phone holds — a different number on the host is a
+    409 and nothing is sealed."""
     body = await _body(request, settings.host_max_json_bytes)
-    expected = None
+    expected: dict[str, int] = {}
     with _http_errors():
         if body.strip():
             doc = session_store.parse_object(body, "the finish body")
-            if "photos" in doc:
-                expected = doc["photos"]
-                if type(expected) is not int:
-                    raise session_store.Refused("`photos` must be an integer")
-        return await asyncio.to_thread(session_store.finish, session_id, expected)
+            for key in ("photos", "sweep"):
+                if key in doc:
+                    if type(doc[key]) is not int:
+                        raise session_store.Refused(f"`{key}` must be an integer")
+                    expected[key] = doc[key]
+        return await asyncio.to_thread(session_store.finish, session_id,
+                                       expected.get("photos"), expected.get("sweep"))

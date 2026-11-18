@@ -11,6 +11,8 @@ views.py::load_session):
         photos.jsonl            one row per photograph, appended as it arrives
         photos/<side>_<NNNN>.jpg
         laser.ply, scan.ply     point-cloud snapshots, replaced whole
+        sweep/                  a laser sweep's video chunks and rig logs
+                                (docs/SWEEP.md), the phone's own bytes
         finished.json           written by `finish`; its presence seals the session
 
 This is NOT the server's own scan format (storage.py: scans/<id>/manifest.json
@@ -28,9 +30,9 @@ is renamed into `photos/`; only then is the row appended. A crash can leave a
 file the manifest does not mention — which a reconstruction ignores, and the
 re-send repairs — and never a row whose file is missing.
 
-**Nothing from the network names a path.** A session id and a photo name are
-matched whole against a strict pattern and a cloud name against a whitelist,
-so no request can reach outside `{storage_dir}/sessions/`.
+**Nothing from the network names a path.** A session id, a photo name and a
+sweep file name are matched whole against a strict pattern and a cloud name
+against a whitelist, so no request can reach outside `{storage_dir}/sessions/`.
 
 Rows are stored as the phone wrote them: every key and value is kept, in
 order, and unknown fields are not read, not validated and not dropped. Only
@@ -41,6 +43,7 @@ native writer itself produces.
 from __future__ import annotations
 
 import functools
+import hashlib
 import io
 import json
 import logging
@@ -49,6 +52,7 @@ import os
 import re
 import secrets
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -69,6 +73,7 @@ PHOTOS_DIR = "photos"
 FINISHED_JSON = "finished.json"
 #: The point clouds a session may carry. Snapshots: each upload replaces the last.
 CLOUDS = ("laser.ply", "scan.ply")
+SWEEP_DIR = "sweep"
 
 #: Lowercase letters, digits, `_` and `-`. No dot and no separator, so an id
 #: can only ever name a direct child of the sessions directory; no uppercase,
@@ -77,6 +82,13 @@ _SESSION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 #: `photos/left_0001.jpg` — photos.py::photo_name, the one shape a row's
 #: `file` may take.
 _PHOTO_FILE = re.compile(r"photos/((left|right)_([0-9]{4,6})\.jpg)")
+#: The files of a sweep (docs/SWEEP.md): `video_0001.mp4` and its frame
+#: sidecar `video_0001.json`, the rig log segment `rig_0001.jsonl`, and
+#: `run.json`. The number is written the one way `f"{n:04d}"` writes it, at
+#: most six digits, so one chunk has exactly one name.
+_SWEEP_NUMBER = r"(?:[0-9]{4}|[1-9][0-9]{4,5})"
+_SWEEP_FILE = re.compile(
+    rf"video_{_SWEEP_NUMBER}\.(?:mp4|json)|rig_{_SWEEP_NUMBER}\.jsonl|run\.json")
 #: Names Windows resolves to a device instead of a directory.
 _RESERVED = frozenset(
     ["CON", "PRN", "AUX", "NUL"]
@@ -84,10 +96,16 @@ _RESERVED = frozenset(
 
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _PLY_MAGIC = (b"ply\n", b"ply\r\n")
+#: An MP4 opens with its `ftyp` box: four bytes of size, then the type.
+_MP4_MAGIC = b"ftyp"
 
 #: Uploads in flight live in the session directory under this prefix, where no
 #: reader looks, and are renamed into place when whole.
 _TEMP_PREFIX = ".upload-"
+#: `finish` clears away only uploads untouched for this long. An upload in
+#: flight writes its temp file with every piece of body; Linux, unlike
+#: Windows, lets a file that is open be deleted, so a fresh one is left alone.
+_STALE_UPLOAD_S = 600
 
 #: One mutation at a time. Requests for one session overlap whenever the phone
 #: retries a call the host is still finishing, and check-then-write on
@@ -141,6 +159,14 @@ def _photo_name(row: dict[str, Any]) -> str:
             or name != f"{side}_{n:04d}.jpg"):
         raise Refused(
             f"row.file {file!r} does not match side={row.get('side')!r} n={n!r}")
+    return name
+
+
+def _sweep_name(name: Any) -> str:
+    if not isinstance(name, str) or not _SWEEP_FILE.fullmatch(name):
+        raise Refused(
+            f"invalid sweep file name {name!r}, expected video_<NNNN>.mp4, "
+            "video_<NNNN>.json, rig_<NNNN>.jsonl or run.json")
     return name
 
 
@@ -348,8 +374,106 @@ def put_cloud(session_id: str, name: str, tmp: Path) -> int:
     return size
 
 
+def sweep_upload_path(session_id: str, name: str) -> Path:
+    """Where the caller streams a sweep file before handing it to
+    `put_sweep`. Refused before any byte is read when the name is not a sweep
+    file's, or the session is finished without this file — then there is
+    nothing a re-send could be equal to. The caller owns the file and removes
+    it if the upload does not finish."""
+    _sweep_name(name)
+    sdir = _existing(session_id)
+    if (sdir / FINISHED_JSON).is_file() and not (sdir / SWEEP_DIR / name).is_file():
+        raise Conflict(f"session {session_id} is finished and has no {SWEEP_DIR}/{name}")
+    return _temp(sdir)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Flush a directory's entries, so a file just renamed into it is there
+    after a power cut. POSIX only: Windows cannot open a directory to flush
+    it, and NTFS journals the rename itself."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def put_sweep(session_id: str, name: str, tmp: Path, size: int,
+              sha256: bytes) -> tuple[dict[str, Any], bool]:
+    """Move a streamed sweep file (a path from `sweep_upload_path`, `size`
+    bytes with this SHA-256) into `sweep/`, once its bytes are what its name
+    says: an MP4 with its `ftyp` box, a `.json` holding one JSON object, a
+    `.jsonl` of JSON-object lines ending in a line break. All UTF-8 without a
+    byte-order mark.
+
+    Returns `({"file", "size"}, stored)`; `stored` is False when the same
+    bytes were already stored under the name. `Conflict` when the name holds
+    different bytes, or the session is finished and does not hold this file.
+    Like a photograph, a sweep file is never replaced.
+    """
+    _sweep_name(name)
+    file = f"{SWEEP_DIR}/{name}"
+    result = {"file": file, "size": size}
+    sdir = _existing(session_id)
+    dest = sdir / SWEEP_DIR / name
+    if not dest.is_file():
+        try:
+            with tmp.open("r+b") as f:   # writable: Windows will not fsync a read-only handle
+                os.fsync(f.fileno())
+                if name.endswith(".mp4"):
+                    if f.read(8)[4:8] != _MP4_MAGIC:
+                        raise Refused(f"{file} is not an MP4: no ftyp box at its start")
+                elif name.endswith(".jsonl"):
+                    # No line at all is an empty log, not a torn one.
+                    for k, line in enumerate(f, start=1):
+                        if not line.endswith(b"\n"):
+                            raise Refused(f"{file} does not end with a line break")
+                        if line.strip():
+                            parse_object(line, f"line {k} of {file}")
+                else:
+                    parse_object(f.read(), file)
+        except FileNotFoundError:
+            # Cleared away under the upload (`finish` takes stale ones). Not
+            # stored either way: below, a finished session refuses it, a twin
+            # upload stored meanwhile is compared, and otherwise the rename
+            # fails — a fault on the host, which the phone retries.
+            pass
+        with _lock:
+            if not dest.is_file():
+                if (sdir / FINISHED_JSON).is_file():
+                    raise Conflict(f"session {session_id} is finished and has no {file}")
+                created = not dest.parent.is_dir()
+                dest.parent.mkdir(exist_ok=True)
+                storage.replace_atomic(tmp, dest)
+                _fsync_dir(dest.parent)
+                if created:
+                    _fsync_dir(sdir)
+                return result, True
+    # Held already: compared with what was received, not with the temp file,
+    # which nothing here needs any more. A stored sweep file never changes,
+    # so the read — a whole video chunk — does not hold up other sessions.
+    with dest.open("rb") as f:
+        same = (os.fstat(f.fileno()).st_size == size
+                and hashlib.file_digest(f, "sha256").digest() == sha256)
+    if not same:
+        raise Conflict(f"{file} is already stored with different content")
+    return result, False
+
+
+def _sweep_files(sdir: Path) -> dict[str, int]:
+    """The sweep files present, name → size in bytes, sorted by name."""
+    sweep = sdir / SWEEP_DIR
+    if not sweep.is_dir():
+        return {}
+    return dict(sorted((e.name, e.stat().st_size) for e in os.scandir(sweep)
+                       if e.is_file() and _SWEEP_FILE.fullmatch(e.name)))
+
+
 def _inventory(sdir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """What has arrived: every row with its file's size, and the clouds."""
+    """What has arrived: every row with its file's size, the clouds and the
+    sweep files."""
     photos_dir = sdir / PHOTOS_DIR
     on_disk = ({e.name: e.stat().st_size for e in os.scandir(photos_dir) if e.is_file()}
                if photos_dir.is_dir() else {})
@@ -369,12 +493,14 @@ def _inventory(sdir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
                            and f"{PHOTOS_DIR}/{name}" not in listed),
         "clouds": {name: (sdir / name).stat().st_size
                    for name in CLOUDS if (sdir / name).is_file()},
+        "sweep": _sweep_files(sdir),
     }
 
 
 def status(session_id: str) -> dict[str, Any]:
-    """Everything the phone needs to resume: which photographs are here, the
-    clouds and their sizes, and whether the session is finished."""
+    """Everything the phone needs to resume: which photographs and sweep
+    files are here, the clouds and their sizes, and whether the session is
+    finished."""
     with _lock:
         sdir = _existing(session_id)
         marker = _marker(sdir)
@@ -383,13 +509,15 @@ def status(session_id: str) -> dict[str, Any]:
                 "finish": marker, **_inventory(sdir, rows)}
 
 
-def finish(session_id: str, expected_photos: int | None = None) -> dict[str, Any]:
+def finish(session_id: str, expected_photos: int | None = None,
+           expected_sweep: int | None = None) -> dict[str, Any]:
     """Seal the session and return the marker written as `finished.json`.
 
     Refused with `Conflict` while any row lacks its file, or when the phone
-    says how many photographs it holds (`expected_photos`) and the host holds
-    a different number — a session sealed short could not be completed.
-    Finishing a finished session returns the marker it already has.
+    says how many photographs (`expected_photos`) or sweep files
+    (`expected_sweep`) it holds and the host holds a different number — a
+    session sealed short could not be completed. Finishing a finished session
+    returns the marker it already has.
     """
     with _lock:
         sdir = _existing(session_id)
@@ -414,16 +542,24 @@ def finish(session_id: str, expected_photos: int | None = None) -> dict[str, Any
                 "photo_bytes": sum(p["size"] for p in inv["photos"]),
                 "unlisted_files": len(inv["unlisted"]),
                 "clouds": inv["clouds"],
+                "sweep": len(inv["sweep"]),
+                "sweep_bytes": sum(inv["sweep"].values()),
             }
         if expected_photos is not None and expected_photos != marker["photos"]:
             raise Conflict(
                 f"the host holds {marker['photos']} photographs, "
                 f"the request expects {expected_photos}")
+        # A marker sealed before sweeps were taken has no count: it held none.
+        if expected_sweep is not None and expected_sweep != marker.get("sweep", 0):
+            raise Conflict(
+                f"the host holds {marker.get('sweep', 0)} sweep files, "
+                f"the request expects {expected_sweep}")
         if not sealed:
             for stale in sdir.glob(f"{_TEMP_PREFIX}*.part"):
                 try:
-                    stale.unlink()
-                except OSError:   # still open: a cloud upload racing the finish
+                    if time.time() - stale.stat().st_mtime > _STALE_UPLOAD_S:
+                        stale.unlink()
+                except OSError:   # still open (Windows), or just removed by its upload
                     pass
             # What is sealed is what was counted: no half-written tail stays
             # behind for a reader to trip over, now that nothing can replace it.
@@ -480,6 +616,16 @@ def photo_path(session_id: str, name: str) -> Path:
     return path
 
 
+def sweep_path(session_id: str, name: str) -> Path:
+    """The stored sweep file `sweep/<name>`, its name held to the pattern an
+    upload is."""
+    _sweep_name(name)
+    path = _existing(session_id) / SWEEP_DIR / name
+    if not path.is_file():
+        raise NotFound(f"session {session_id} has no {SWEEP_DIR}/{name}")
+    return path
+
+
 def thumbnail(session_id: str, name: str) -> bytes:
     """A small JPEG of a stored photograph, upright (EXIF orientation
     applied). Made on demand and kept in memory: the session directory stays
@@ -525,6 +671,7 @@ def list_sessions() -> list[dict[str, Any]]:
             "started_utc": doc.get("started_utc") if isinstance(doc, dict) else None,
             # One row, one line — counted, not parsed: this runs per session.
             "photos": manifest.read_bytes().count(b"\n") if manifest.is_file() else 0,
+            "sweep": len(_sweep_files(sdir)),
             "finished": (sdir / FINISHED_JSON).is_file(),
         })
     return out

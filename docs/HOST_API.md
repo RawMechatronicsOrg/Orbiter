@@ -15,7 +15,7 @@ repeated without harm and the host can always say what it already holds.
 The self-hosted host is the Orbiter server. The routes live in
 `server/orbiter_server/routes/host.py`, the storage rules in
 `server/orbiter_server/session_store.py`, the tests in
-`server/orbiter_server/test_host_sessions.py`.
+`server/orbiter_server/test_host_sessions.py` and `test_host_sweep.py`.
 
 Reconstruction is not part of this API yet. See
 [Planned: reconstruction](#planned-reconstruction) at the end.
@@ -35,11 +35,16 @@ an uploaded session as exactly such a directory:
     photos/left_0002.jpg
     laser.ply                 optional point cloud snapshot
     scan.ply                  optional point cloud snapshot
+    sweep/video_0001.mp4      optional laser sweep: video chunks, their frame
+    sweep/video_0001.json       sidecars, the rig's log segments and run.json,
+    sweep/rig_0001.jsonl        byte for byte (see SWEEP.md)
+    sweep/run.json
     finished.json             written by the host when the phone finishes
 ```
 
 Everything except `finished.json` is the phone's own data. A finished session
-can be opened by the native reader as it is.
+can be opened by the native reader as it is. A session may hold photographs, a
+sweep ([SWEEP.md](SWEEP.md)), or both; a pure sweep has no `photos.jsonl`.
 
 This is not the format of the Orbiter server's own scans
 (`scans/<id>/manifest.json`, uploaded through `POST /scans/{id}/photos`).
@@ -63,11 +68,11 @@ with one of these status codes:
 
 | Code | Meaning |
 |------|---------|
-| `400` | The request is malformed: invalid JSON, wrong schema, an invalid session id or file name, a file that is not a JPEG or a PLY, a missing multipart part. Do not retry unchanged. |
+| `400` | The request is malformed: invalid JSON, wrong schema, an invalid session id or file name, a file that is not a JPEG or a PLY, a sweep file that is not what its name says, a missing multipart part. Do not retry unchanged. |
 | `401` | Missing or wrong bearer token. |
 | `404` | No session with this id. Create it first. |
 | `409` | The request disagrees with what the host already holds: same name, different content; or the session is finished. Do not retry unchanged. |
-| `411` | A photo upload without a `Content-Length` header. |
+| `411` | A photo or sweep file upload without a `Content-Length` header. |
 | `413` | A body over the size limit. The host may close the connection without reading the rest. |
 | `415` | Wrong `Content-Type`. |
 
@@ -87,8 +92,9 @@ filesystem distinguishes case. The workbench's own ids look like
 without a byte-order mark. Other encodings are refused with `400`.
 
 **Size limits.** Defaults: 1 MiB for `session.json`, for one row and for the
-finish body; 32 MiB for one photograph; 512 MiB for one point cloud. All are
-settings, see [Settings](#settings).
+finish body; 32 MiB for one photograph; 512 MiB for one point cloud and for
+one sweep video chunk; 16 MiB for any other sweep file. All are settings, see
+[Settings](#settings).
 
 ## Routes
 
@@ -187,18 +193,86 @@ Responses:
 - `409` — the session is finished.
 - `404`, `400`, `413`, `415` as above.
 
+### Sweep files
+
+`PUT /host/sessions/{session_id}/sweep/{name}`
+
+A laser sweep ([SWEEP.md](SWEEP.md)) is filmed in chunks of a few seconds, and
+the phone uploads each chunk and each rig log segment as soon as it is closed,
+while it is still filming. Each call stores one file of the session's `sweep/`
+directory.
+
+`{name}` is one of
+
+- `video_<number>.mp4` — a chunk of film;
+- `video_<number>.json` — the frame sidecar of that chunk;
+- `rig_<number>.jsonl` — a segment of the rig's log;
+- `run.json` — what the sweep did, written once at its end.
+
+`<number>` is written with at least four digits and at most six, the way the
+phone names its files (`video_0001.mp4`, `rig_12345.jsonl`): `0001` and
+`12345` are names, `1`, `00001` and `1234567` are not. Any other name, a
+different case included, is refused with `400`.
+
+Request: `Content-Type: application/octet-stream`, the body is the file, with
+a `Content-Length` header and no `Transfer-Encoding` (a chunked body answers
+`411`, as for photographs). A video chunk may be up to 512 MiB; a sidecar, a
+rig log segment or `run.json` up to 16 MiB, because the host reads it whole to
+check it (a 5 s sidecar at 30 fps is about 20 KB, a rig segment at 200 Hz
+about 100 KB). A body declared over its limit is refused with `413` before any
+of it is read. The host checks only that the bytes are what the name says:
+
+- `.mp4`: the bytes 4 to 8 are `ftyp` (an MP4 opens with its `ftyp` box).
+- `.json`: one JSON object, UTF-8 without a byte-order mark.
+- `.jsonl`: UTF-8 without a byte-order mark, every line that is not empty is
+  one JSON object, and the file ends with a line break (a file with no lines
+  at all is an empty log and is taken).
+
+Anything else is refused with `400`. Nothing in the files is read beyond that;
+they are stored byte for byte.
+
+The host writes the body to a temporary file, flushes it to disk (`fsync`),
+renames it into `sweep/` and, where the operating system allows it (not on
+Windows), flushes the directory too; the answer comes after that. A sweep file
+follows the rules of a photograph, not of a cloud: it is never replaced. A
+re-send of a file the host holds is compared with the stored file (size and
+SHA-256 of the received body) and answered from it.
+
+Responses:
+
+- `201` — stored:
+  `{"file": "sweep/video_0001.mp4", "size": 52428800, "stored": true}`
+- `200` — a file with this name and the same bytes is already stored; nothing
+  changed. Same body with `"stored": false`.
+- `409` — a file with this name is already stored with different bytes; or
+  the session is finished and does not hold this file. What the host holds
+  stays as it was.
+- `404`, `400`, `411`, `413`, `415` as above.
+
+Sweep files may be sent in any order and several at once, and alongside
+photographs. The phone sends what is closed and comes back for the rest; the
+session stays open until it is finished.
+
+The session status lists the sweep files the host holds (see
+[Session status](#session-status)), finish takes the phone's count of them
+(see [Finish a session](#finish-a-session)), and a stored file can be read
+back (see [A sweep file](#a-sweep-file)).
+
 ### Finish a session
 
 `POST /host/sessions/{session_id}/finish`
 
-Request: either no body, or a JSON object `{"photos": N}` where `N` is the
-number of photographs (rows) the phone holds for this session, as a JSON
-integer. Send it: it is the only end-to-end check that nothing is missing, and
-a finished session cannot be added to.
+Request: either no body, or a JSON object `{"photos": N, "sweep": M}`, each
+field optional. `N` is the number of photographs (rows) the phone holds for
+this session, `M` the number of files in its `sweep/` directory, each a JSON
+integer. Send them: they are the only end-to-end check that nothing is
+missing, and a finished session cannot be added to. A pure sweep sends
+`{"photos": 0, "sweep": M}` or just `{"sweep": M}`; a session without a sweep
+may leave `sweep` out.
 
 The host checks that every row in `photos.jsonl` has its file and, when `N` is
-given, that it holds exactly `N` rows. If so it writes `finished.json` and
-returns it:
+given, that it holds exactly `N` rows; when `M` is given, that it holds
+exactly `M` sweep files. If so it writes `finished.json` and returns it:
 
 ```json
 {
@@ -209,28 +283,32 @@ returns it:
   "photos_by_side": {"left": 120},
   "photo_bytes": 34093560,
   "unlisted_files": 0,
-  "clouds": {"laser.ply": 18734211}
+  "clouds": {"laser.ply": 18734211},
+  "sweep": 266,
+  "sweep_bytes": 6924451840
 }
 ```
 
 `unlisted_files` counts JPEGs in `photos/` that no row mentions (the remains
 of an upload that was interrupted and never repeated). They are harmless and
-readers ignore them.
+readers ignore them. `sweep` is the number of sweep files, `sweep_bytes` their
+total size; both are `0` for a session without a sweep. A session finished by
+a host older than sweep files has neither field and counts as `0`.
 
 Responses:
 
 - `200` — the session is finished; the body is `finished.json`. Finishing a
   session that is already finished returns the same document again.
 - `409` — a row has no file, or `N` does not match the number of rows the
-  host holds. Nothing is sealed; ask for the status, send what is missing,
-  finish again. Also `409` when the session is already finished and `N`
-  differs from the count it was sealed with.
-- `404`, `400` (the body is not a JSON object, or `photos` is present and not
-  an integer — `null` included), `413` as above.
+  host holds, or `M` the number of sweep files. Nothing is sealed; ask for the
+  status, send what is missing, finish again. Also `409` when the session is
+  already finished and `N` or `M` differs from the count it was sealed with.
+- `404`, `400` (the body is not a JSON object, or `photos` or `sweep` is
+  present and not an integer — `null` included), `413` as above.
 
-After a session is finished, adding a new photograph or putting a cloud
-answers `409`. Re-sending a photograph that is already in the session still
-answers `200`.
+After a session is finished, adding a new photograph or sweep file, or putting
+a cloud, answers `409`. Re-sending a photograph or sweep file that is already
+in the session with the same bytes still answers `200`.
 
 ### Session status
 
@@ -250,7 +328,12 @@ resuming.
   ],
   "missing": [],
   "unlisted": [],
-  "clouds": {"laser.ply": 18734211}
+  "clouds": {"laser.ply": 18734211},
+  "sweep": {
+    "rig_0001.jsonl": 151203,
+    "video_0001.json": 31877,
+    "video_0001.mp4": 52428800
+  }
 }
 ```
 
@@ -258,6 +341,9 @@ resuming.
   of its JPEG in bytes. A photograph listed here has arrived completely and
   need not be sent again.
 - `clouds` — the clouds present and their sizes in bytes.
+- `sweep` — the sweep files present, by name (without the `sweep/` prefix,
+  sorted), with their sizes in bytes; `{}` for a session without a sweep. A
+  file listed here has arrived completely and need not be sent again.
 - `finished` — whether the session is sealed; `finish` is then the content of
   `finished.json`, otherwise `null`.
 - `missing` — rows whose JPEG is not on disk (`size` is `null` for them). This
@@ -274,17 +360,17 @@ Responses: `200`, `404`, `400` (invalid id).
 ```json
 [
   {"session_id": "20261115-101500", "started_utc": "2026-11-15T10:15:00Z",
-   "photos": 120, "finished": true}
+   "photos": 120, "sweep": 266, "finished": true}
 ]
 ```
 
 Every session on the host, sorted by id, highest first. `started_utc` is taken
 from the session's `session.json` (`null` if it has none); `photos` is the
-number of rows.
+number of rows; `sweep` the number of sweep files.
 
 ## Reading a session back
 
-Three read-only routes let a viewer follow a session while it is being
+Four read-only routes let a viewer follow a session while it is being
 uploaded. The Orbiter web UI uses them for its capture monitor (Library →
 Phone sessions); the phone does not need them. They take the same optional
 token as every other route and validate names the same way.
@@ -342,6 +428,17 @@ Responses: `200` (`image/jpeg`); `404`; `400` when the name is invalid or the
 stored file cannot be decoded as a JPEG (the upload check looks only at the
 signature).
 
+### A sweep file
+
+`GET /host/sessions/{session_id}/sweep/{name}`
+
+The stored sweep file, byte for byte. `{name}` is the file name without the
+`sweep/` prefix (`video_0001.mp4`) and must have the same shape an upload
+requires; anything else is a `400`.
+
+Responses: `200` (`video/mp4`, `application/json` or `application/x-ndjson`,
+by the extension); `404` when the session or the file is not there; `400`.
+
 ## Resuming
 
 The rules that make an interrupted upload safe to continue:
@@ -349,24 +446,34 @@ The rules that make an interrupted upload safe to continue:
 1. Every call is idempotent. If the phone did not receive an answer, it sends
    the same request again. The host answers `200` or `201`; both mean "this is
    stored". A photograph is stored once no matter how often it is sent.
-2. The host never overwrites. The same session id or photograph name with
-   different content is a `409`, and what the host holds stays as it was. A
-   `409` on a re-send means the phone's copy changed after the first upload,
-   which is a bug on the phone, not something to retry.
+2. The host never overwrites. The same session id, photograph name or sweep
+   file name with different content is a `409`, and what the host holds stays
+   as it was. A `409` on a re-send means the phone's copy changed after the
+   first upload, which is a bug on the phone, not something to retry.
 3. Clouds are the exception: they are snapshots, and a `PUT` always replaces.
 4. The host is the authority on what has arrived. After a break, or on app
    start with an unfinished upload, the phone calls
    `GET /host/sessions/{id}`:
    - `404`: the session was never created. Create it and send everything.
-   - otherwise send every photograph whose `file` is not in `photos`, put the
-     clouds again if their size differs from the phone's or they changed, and
-     finish.
-5. Finish with the row count. A `200` from finish with the phone's own `N` is
-   the confirmation that the whole session is on the host; only then may the
-   phone consider the upload done.
+   - otherwise send every photograph whose `file` is not in `photos` and every
+     sweep file whose name is not in `sweep`, put the clouds again if their
+     size differs from the phone's or they changed, and finish.
+5. Finish with the counts. A `200` from finish with the phone's own `N` (and
+   `M`, for a sweep) is the confirmation that the whole session is on the
+   host; only then may the phone consider the upload done.
 
 A photograph is acknowledged (`2xx`) only after the host has written its JPEG
-and its row and asked the operating system to flush both files (`fsync`).
+and its row and asked the operating system to flush both files (`fsync`). A
+sweep file is acknowledged only after it has been flushed and renamed into
+`sweep/`, and the directory flushed where the system allows. Finish clears
+away temporary files of uploads that died, but only ones untouched for ten
+minutes, so an upload still in flight is not cut off.
+
+During a sweep the session is open while the phone films: the phone sends each
+closed chunk and segment at once, and a status call shows which have arrived.
+Rule 4 holds at any point of it, not only at the end. The phone sends only
+files that have their final name: one still being written is not yet a sweep
+file, and once sent a file must not change.
 
 If the host itself crashes mid-upload, `photos.jsonl` can be left with a
 half-written or unreadable line. The host treats the manifest as good up to
@@ -386,6 +493,8 @@ from `.env`):
 | `ORBITER_HOST_TOKEN` | empty | Bearer token for every `/host` route. Empty means no authentication. |
 | `ORBITER_HOST_MAX_PHOTO_BYTES` | `33554432` (32 MiB) | Largest accepted JPEG. |
 | `ORBITER_HOST_MAX_CLOUD_BYTES` | `536870912` (512 MiB) | Largest accepted point cloud. |
+| `ORBITER_HOST_MAX_SWEEP_BYTES` | `536870912` (512 MiB) | Largest accepted sweep video chunk (`video_<number>.mp4`). |
+| `ORBITER_HOST_MAX_SWEEP_JSON_BYTES` | `16777216` (16 MiB) | Largest accepted sweep sidecar, rig log segment or `run.json`; these are read whole to be checked. |
 | `ORBITER_HOST_MAX_JSON_BYTES` | `1048576` (1 MiB) | Largest accepted `session.json`, row, and finish body. |
 
 The native tools take a session directory, so an uploaded session is used by
@@ -416,12 +525,17 @@ curl -H "$AUTH" \
 curl -H "$AUTH" -H "Content-Type: application/octet-stream" \
      -X PUT --data-binary @laser.ply $HOST/host/sessions/$SID/clouds/laser.ply
 
+# 3b. a sweep: each file of sweep/ as it is closed (curl sends the length)
+curl -H "$AUTH" -H "Content-Type: application/octet-stream" \
+     -X PUT --data-binary @sweep/video_0001.mp4 \
+     $HOST/host/sessions/$SID/sweep/video_0001.mp4
+
 # after a break: ask what arrived
 curl -H "$AUTH" $HOST/host/sessions/$SID
 
-# 4. finish, stating how many photographs the phone holds
+# 4. finish, stating how many photographs and sweep files the phone holds
 curl -H "$AUTH" -H "Content-Type: application/json" \
-     -d '{"photos": 120}' $HOST/host/sessions/$SID/finish
+     -d '{"photos": 120, "sweep": 266}' $HOST/host/sessions/$SID/finish
 ```
 
 The row goes in with `--form-string`, not `-F`: `-F` gives `;`, `@` and `<`
@@ -437,14 +551,22 @@ in a value a meaning of their own.
 - It does not take the laser-stripe sidecars (`stripe/<side>_<NNNN>.npz`) that
   the desktop workbench writes next to each photograph. A row's `stripe` field
   is kept, but no file stands behind it on the host.
-- It has no route to change or delete a session or a photograph, and none to
-  download a whole session or a point cloud. Sessions are removed by deleting
-  their directory on the host.
+- It does not read a sweep beyond the checks of
+  [Sweep files](#sweep-files). It does not decode the video, match a chunk to
+  its sidecar or a sidecar's frames to the MP4, check that the rig segments
+  are complete, or compare `run.json`'s counts with the files it holds; the
+  count given to finish is the only completeness check. Turning a sweep into
+  points is processing's work ([SWEEP.md](SWEEP.md)).
+- It has no route to change or delete a session, a photograph or a sweep
+  file, and none to download a whole session or a point cloud. Sessions are
+  removed by deleting their directory on the host.
 - The Orbiter web UI shows uploaded sessions and their photographs (Library →
-  Phone sessions), read-only. It does not load them into the 3D view.
+  Phone sessions), read-only. It does not show sweep files and does not load
+  anything into the 3D view.
 - It limits each request, not the total: there is no quota on the number of
-  sessions or photographs, no limit on simultaneous cloud uploads and no check
-  of free disk space. On a network that is not trusted, set the token.
+  sessions, photographs or sweep files, no limit on simultaneous cloud or
+  sweep uploads and no check of free disk space. On a network that is not
+  trusted, set the token.
 - It serialises writes inside one server process. Run the Orbiter server as a
   single process (its default); several workers sharing one storage directory
   would need a file lock this implementation does not have.
