@@ -234,14 +234,19 @@ def build_turntable_info() -> dict | None:
     ``turntable`` block of ``sfm_priors.json``).
 
     Everything here lives in the same co-rotating world frame as the image
-    poses (the platform frame — the board is glued to the platform, so its
-    calibrated reference pose ``calib_board_world`` is CONSTANT in it):
+    poses (the platform frame — the tiles are glued to the platform, so the
+    calibrated placement of their map, ``calib_map_world``, is CONSTANT in it):
 
       * ``axis_xy_mm`` — turntable rotation axis (= disc centre);
-      * ``board`` — ChArUco board→world pose (Rodrigues ``rvec``, ``t`` mm)
-        plus its physical extent. Stamped from this NOMINAL calibrated pose:
-        during an object scan the board is often occluded, so per-frame
-        detection is deliberately not relied upon.
+      * ``tiles`` — each tile of the calibrated map: its name and the four
+        corners of its printed square in the world, millimetres, in the order
+        top-left, top-right, bottom-right, bottom-left as printed. Stamped
+        from the calibration: during an object scan the tiles are often
+        occluded, so per-frame detection is deliberately not relied upon.
+
+    The single calibration board this block used to describe (``board``) is
+    gone with the single-board calibration; a consumer that masks the board
+    masks the tiles instead.
 
     ``None`` when the rig was never calibrated (uncalibrated scans keep a
     fully working priors file without the block).
@@ -254,20 +259,28 @@ def build_turntable_info() -> dict | None:
     info: dict = {
         "axis_xy_mm": [float(axis[0]), float(axis[1])],
     }
-    zr = state.get("calib_board_world")
-    sx = state.get("charuco_squares_x")
-    sy = state.get("charuco_squares_y")
-    sq = state.get("charuco_square_length_mm")
-    if (
-        isinstance(zr, dict) and zr.get("rvec") is not None
-        and zr.get("t") is not None and sx and sy and sq
-    ):
-        info["board"] = {
-            "rvec": [float(v) for v in zr["rvec"]],
-            "t": [float(v) for v in zr["t"]],
-            "width_mm": float(sx) * float(sq),
-            "height_mm": float(sy) * float(sq),
-        }
+    placed, tile_map = state.get("calib_map_world"), state.get("calib_map")
+    if isinstance(placed, dict) and isinstance(tile_map, dict):
+        try:
+            from markermap import core as mm
+
+            Rw = Rotation.from_rotvec(np.asarray(placed["rvec"], float)).as_matrix()
+            tw = np.asarray(placed["t"], float)
+            solved = mm.MarkerMap.from_json(tile_map)
+            tiles = []
+            for key in solved.ids():
+                Rl, tl = solved.poses[key]
+                w, h = solved.spec.geometry(key).size_mm
+                outline = np.array([[-w / 2, h / 2, 0.0], [w / 2, h / 2, 0.0],
+                                    [w / 2, -h / 2, 0.0], [-w / 2, -h / 2, 0.0]])
+                world = (outline @ Rl.T + tl) @ Rw.T + tw
+                tiles.append({"id": str(key),
+                              "corners_mm": [[float(v) for v in p] for p in world]})
+            info["tiles"] = tiles
+            info["map_world"] = {"rvec": [float(v) for v in placed["rvec"]],
+                                 "t": [float(v) for v in placed["t"]]}
+        except (KeyError, TypeError, ValueError):
+            pass          # a state file that does not hold a readable map
     return info
 
 

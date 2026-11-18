@@ -1,11 +1,11 @@
 """ChArUco detection per frame, with the corners tracked between detections.
 
-NOT reimplemented here. `orbiter_server.calibration` already owns detection,
+NOT reimplemented here. `orbiter_server.charuco` already owns detection,
 including the flat-board pose ambiguity work, and those functions turned out
 to be pure — they take a board and intrinsics as arguments and never touch the
 global model — so they are imported and called directly. Duplicating that
 numerics would be the one genuinely expensive mistake available in this
-module: a second copy would drift from the one the calibration actually runs,
+module: a second copy would drift from the one the rest of the workbench runs,
 and the drift would be invisible until a solve came out wrong.
 
 **Why track at all.** A full ChArUco pass is the most expensive thing this app

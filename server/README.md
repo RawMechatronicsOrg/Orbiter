@@ -5,7 +5,8 @@ FastAPI service for the two-axis Orbiter turntable.
 Compared to the parent research rig it intentionally omits the laser
 triangulator and the photogrammetry job orchestration — what remains is
 the minimum required to drive the rig, capture (manual or motion-planned)
-photo sessions, and run ChArUco hand-eye geometry calibration.
+photo sessions, and calibrate the rig's geometry on the map of ChArUco
+tiles glued to the platform.
 
 ## What it does
 
@@ -104,10 +105,108 @@ docker run --rm -p 8000:8000 \
 ## Out of scope
 
 The parent research rig carries a live laser-stripe triangulator and a
-photogrammetry job orchestrator. Neither is shipped here. The kit does
-ship a ChArUco hand-eye solver (`calibration.py`) so the rig geometry —
-and, since v0.2, the camera intrinsics, the turntable axis, the EL-axis
-tilt and per-view diagnostics — can be derived from calibration photos
-rather than measured with calipers and entered by hand. The SfM-priors
-exporter writes COLMAP-ready poses from that derived geometry; refining
+photogrammetry job orchestrator. Neither is shipped here. The SfM-priors
+exporter writes COLMAP-ready poses from the calibrated geometry; refining
 them further is a downstream COLMAP-side step.
+
+## Geometry calibration
+
+One algorithm everywhere: the marker map of ChArUco tiles
+(`orbiter_server/markermap/`, described in `native/docs/MARKERMAP.md`). The
+single-board hand-eye calibration is gone.
+
+`calibrate_geometry` (`calibration.py`; Machine config → Step 4 in the UI)
+drives the rig over the **empty platform** — `full`: elevation rings 25° /
+45° / 65° × 12 azimuths and 4 stops again (40 photos); `quick`: 30° / 55° ×
+8 and 2 again (18) — arriving at every stop from the same side, photographs
+the tiles with the configured camera, records the encoder angles, and calls
+`markermap.core.calibrate_rig`, which solves the machine and the camera
+together. During the sweep the server holds the control lease and, on a rig
+with lights, the neutral light; both are given back before the solve, and
+on a stop or a cancellation. Progress is `model.calib_progress`; the
+solver's account — held-out prediction error overall and per ring, the
+per-frame warp check, what was left out or refused and why, which camera
+the solve started from — is `model.calib_last_run` and, once applied,
+`model.calib_report`. Photographs, `poses.csv`, `map.json`, `report.json`
+and `run.json` stay in `<ORBITER_STORAGE_DIR>/calibrations/<UTC stamp>/`.
+
+The solver's gate decides whether a solved run is a machine
+(`RigCalibration.accepted`; thresholds in `native/docs/MARKERMAP.md`, section
+6). A result it does not accept is **not applied**: the command fails with the
+gate's reasons, `model.calib_last_run` carries `ok: false`, `refused` and the
+whole report, and the run's files are written all the same.
+
+**Solving a saved run again.** `calibrate_geometry {"run": "<folder name>"}`
+solves the photographs and `poses.csv` already in
+`<ORBITER_STORAGE_DIR>/calibrations/<folder name>` — no sweep, no camera, no
+control lease, nothing moves, the rig may be switched off, and the EL zero is
+not asked for. Everything after the sweep is the same code: the solve, the
+gate, the report, `apply`, the files. `"apply": false` is a dry run. It is how
+a result gets into the model when the solver has changed since the
+photographs were taken, or when the sweep's own solve was refused.
+
+```
+POST /command/calibrate_geometry
+{"run": "20261115-104713", "apply": true}
+```
+
+(the body is the argument object; over the WebSocket it is the same command
+with the same arguments. `200 {"ok": true, "result": <report>}`; a refusal is
+`400` with the reason.)
+
+- `run` is the folder's bare name. A path, `..`, a name that is not a direct
+  child of `calibrations/`, a folder without `poses.csv` or without
+  photographs: refused. So is a run while a scan, a calibration or a motor
+  calibration is in progress.
+- The report and the map of the solve before are kept in the folder as
+  `report.<UTC time written>.json` and `map.<UTC time written>.json`; the new
+  ones take their names. The report carries `resolved: {run, stamps}`.
+- **Stamps.** A calibration is stale when an encoder zero or the motor
+  calibration differs from the one its angles were read under
+  (`calib_encoder_zero`, `calib_motor_cal`). A sweep records both in
+  `run.json` (with the mechanics, the tiles, the stops as visited and the
+  camera the capture node reported), and a later solve of that folder reads
+  them from there — a run of other tiles or other mechanics is refused. A
+  folder from before `run.json` has no such record: the rig's present zeros
+  and motor calibration then stand in (`stamps: "the rig's present ones"`),
+  which assumes they have not changed since the photographs, and the report's
+  first warning says so. With the rig not connected there is nothing to take
+  (`stamps: "none"`): the calibration is applied unstamped. It is then not
+  reported stale when the rig comes back — and it cannot be when a zero or the
+  motor calibration is changed afterwards. Only a new sweep gives that check
+  back.
+- The stops of the report (`photos`) come from the sweep's record; without it,
+  from `poses.csv` alone — encoder angles, no commanded ones — and a
+  photograph listed there but missing from the folder is reported as lost.
+
+The result lands in the model fields the scan loop already reads
+(`calib_extrinsic`, `turntable_axis`, `rocker_correction`,
+`el_encoder_scale`, `az_encoder_correction`, `camera_*`), plus the tile map
+(`calib_map`, and `calib_map_world`, its placement in the server's world).
+AZ harmonics are solved only with `ORBITER_AZ_HARMONIC_ENABLED` on —
+otherwise the scan loop would not apply what was fitted.
+
+The tiles are a setting, `model.landmark_groups` (`set_landmark_groups`;
+Machine config → Step 3): dictionary, id range, tile layout, sizes as
+designed and the print scale. The default is this rig's platform — seven
+3×3 tiles P1..P7, `DICT_5X5_100`, ids 70–97, 24 mm squares printed at 94 %
+(22.56 mm on the paper):
+
+```json
+{"name": "platform", "kind": "tile", "dictionary": "DICT_5X5_100",
+ "id_first": 70, "id_last": 97, "squares": [3, 3],
+ "square_mm": 24.0, "marker_mm": 17.76, "print_scale": 0.94, "prefix": "P"}
+```
+
+A calibration is current while the mechanics (`rig_id`), encoder zeros,
+motor calibration and tiles are the ones it was solved with; otherwise it
+is `stale` with the reason and scans are refused. A state file written by
+the single-board calibration still loads; that rig is reported as stale —
+"solved by the single-board calibration" — until it is calibrated on the
+tiles or reset.
+
+The server's OpenCV is whatever its interpreter has (system Python 3.13
+here: 4.13). The marker map does not use `CharucoDetector`, whose corners
+are shifted by half a pixel under 4.x; `charuco.py` — the board helpers the
+native stereo workbench still imports — subtracts the shift measured by
+`markermap.core.charuco_corner_offset()`.

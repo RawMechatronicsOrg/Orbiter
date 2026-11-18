@@ -33,23 +33,28 @@ PERSISTED_FIELDS: frozenset[str] = frozenset({
     "camera_tilt_deg", "camera_pan_deg", "turntable_axis",
     "el_kinematic_offset_deg", "az_kinematic_offset_deg",
     "camera_preset", "camera_url", "esp_ip", "esp_autodiscover",
-    # camera intrinsics + ChArUco board params (used by calibration.py)
+    # camera intrinsics (solved by the calibration) and the image size they
+    # are for
     "camera_fx", "camera_fy", "camera_cx", "camera_cy", "camera_distortion",
-    "charuco_squares_x", "charuco_squares_y",
-    "charuco_square_length_mm", "charuco_marker_length_mm", "aruco_dict_id",
-    # Set True once a ChArUco geometry calibration has been applied; the UI
-    # keys a "not calibrated" warning off it. `calib_rig_id` records which
-    # mechanics (rig GLB) it was solved on, `calib_encoder_zero` with which
-    # encoder zeros.
-    "calibrated", "calib_extrinsic", "calib_board_world", "calib_rig_id",
-    "calib_encoder_zero", "calib_motor_cal",
+    "calib_image_size",
+    # The landmark groups printed and stuck on (the tile map's input), and
+    # which of them the rig is calibrated on.
+    "landmark_groups", "calib_group",
+    # Set True once a geometry calibration has been applied; the UI keys a
+    # "not calibrated" warning off it. `calib_rig_id` records which mechanics
+    # (rig GLB) it was solved on, `calib_encoder_zero` with which encoder
+    # zeros, `calib_landmarks` with which tiles; `calib_map` is the tile map
+    # itself and `calib_map_world` its placement; `calib_report` is the
+    # solver's account of the run.
+    "calibrated", "calib_extrinsic", "calib_map_world", "calib_map", "calib_landmarks",
+    "calib_report", "calib_rig_id", "calib_encoder_zero", "calib_motor_cal",
     # Whether the EL encoder zero has been set (see encoder_init.py).
     "encoder_zero_initialized",
-    # EL-axis correction (tilt + transverse offset) from the hand-eye refine.
+    # EL-axis tilt solved by the calibration.
     "rocker_correction",
-    # AZ-encoder first-harmonic correction [a_c, a_s] (deg) from the refine.
+    # AZ-encoder harmonics [h0, h1, h2, h3] (deg) solved by the calibration.
     "az_encoder_correction",
-    # EL encoder scale k (el_true = k·el) from the refine.
+    # EL encoder scale k (el_true = k·el) solved by the calibration.
     "el_encoder_scale",
     "motion_plan",
     # Binocular pair config — the per-run baseline the operator sets in the
@@ -61,12 +66,13 @@ PERSISTED_FIELDS: frozenset[str] = frozenset({
 })
 
 
-# What a geometry calibration writes (calibration.apply_result) and so what
+# What a geometry calibration writes (calibration.apply) and so what
 # `reset_calibration` puts back to the defaults. `arm_radius_mm = 0` means
 # "use the CAD arm" (scene_graph.effective_arm_radius).
 CALIBRATION_FIELDS: tuple[str, ...] = (
     "calibrated", "calib_rig_id", "calib_encoder_zero", "calib_motor_cal",
-    "calib_extrinsic", "calib_board_world",
+    "calib_extrinsic", "calib_map_world", "calib_map", "calib_landmarks",
+    "calib_report", "calib_last_run",
     "rocker_correction", "az_encoder_correction", "el_encoder_scale",
     "calib_test_msg",
     "arm_radius_mm", "camera_offset_mm", "camera_tilt_deg", "camera_pan_deg",
@@ -78,7 +84,47 @@ CALIBRATION_FIELDS: tuple[str, ...] = (
 _DERIVED_FROM: frozenset[str] = frozenset({
     "calibrated", "calib_rig_id", "rig_id", "encoder_zero", "calib_encoder_zero",
     "motor_cal", "calib_motor_cal",
+    "calib_map", "calib_map_world", "calib_extrinsic", "calib_landmarks",
+    "landmark_groups", "calib_group",
 })
+
+
+def _default_landmark_groups() -> list[dict[str, Any]]:
+    """The tiles on the Orbiter's platform, as the documented example: seven
+    ChArUco 3x3 tiles P1..P7 of DICT_5X5_100, ids 70-97 (tile Pn owns ids
+    70+4(n-1) .. 73+4(n-1)). The sheet was designed with 24 mm squares and
+    17.76 mm markers and came out of the printer at 94 % — its 100 mm bar
+    measures 94 mm — so the sizes on the paper are 22.56 mm and 16.694 mm.
+
+    A group is entered as designed plus the print scale: `square_mm` and
+    `marker_mm` are the sheet's nominal sizes, `print_scale` is what the
+    ruler says the printer made of them. Never re-enter the sizes for a
+    print that came out small: measure the bar and set the scale."""
+    return [{
+        "name": "platform", "kind": "tile", "dictionary": "DICT_5X5_100",
+        "id_first": 70, "id_last": 97, "squares": [3, 3],
+        "square_mm": 24.0, "marker_mm": 17.76, "print_scale": 0.94, "prefix": "P",
+    }]
+
+
+def landmark_key(group: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What of a landmark group a tile map depends on, at the sizes on the
+    paper: a calibration solved with other values describes other tiles."""
+    if not isinstance(group, dict):
+        return None
+    try:
+        scale = float(group.get("print_scale", 1.0))
+        return {
+            "name": str(group["name"]), "kind": str(group.get("kind", "tile")),
+            "dictionary": str(group["dictionary"]),
+            "id_first": int(group["id_first"]), "id_last": int(group["id_last"]),
+            "squares": [int(v) for v in group.get("squares", (3, 3))],
+            "square_mm": round(float(group.get("square_mm", 0.0)) * scale, 4),
+            "marker_mm": round(float(group["marker_mm"]) * scale, 4),
+            "prefix": str(group.get("prefix", "")),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def motor_signature(motor_cal: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -219,7 +265,7 @@ class ModelState:
     # and auto-fills `esp_ip` whenever the firmware announces itself. Can be
     # toggled from the UI for fully-manual control.
     esp_autodiscover: bool = True
-    # ── camera intrinsics (used by calibration.py for ChArUco hand-eye) ──
+    # ── camera intrinsics (the calibration's starting point, then its result) ──
     # Defaults are a reasonable guess for a 1920×1080 IP Webcam stream at
     # ~50° HFOV. Replace with values from a proper intrinsics calibration
     # if metric accuracy matters.
@@ -229,26 +275,23 @@ class ModelState:
     camera_cy: float = 540.0
     # OpenCV distortion: (k1, k2, p1, p2, k3). Zero = no distortion model.
     camera_distortion: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0])
-    # ── ChArUco calibration board geometry ──
-    # Defaults match the physical board taped to the rig: 8×8 ChArUco,
-    # DICT_5X5_100, measured square = 36 mm (printed at 1.2× of a 30 mm
-    # source), marker = 26.64 mm (= 36 × 22.2/30, keeping the source's 74 %
-    # marker/square ratio). MEASURE your printed board with a ruler and set
-    # these (Machine config → Board) — a 20 % size error biases every distance
-    # the solver reports (camera mount, board placement) by the same 20 %.
-    # Regenerate at https://calib.io/pages/camera-calibration-pattern-generator
-    charuco_squares_x: int = 8
-    charuco_squares_y: int = 8
-    charuco_square_length_mm: float = 36.0
-    charuco_marker_length_mm: float = 26.64
-    # ArUco dictionary id (cv2.aruco.DICT_* int constant; 5 = DICT_5X5_100, the
-    # default printed board). Persisted so the board spec is fully data-driven
-    # — together with the square/marker sizes it is the ONLY user input the
-    # photo-based calibration needs (intrinsics and axis are solved from photos).
-    aruco_dict_id: int = 5    # DICT_5X5_100
-    # True once a ChArUco geometry calibration has been applied (set by
-    # calibration.apply_result). Persisted so the UI can show a "not
-    # calibrated" warning on a fresh rig that has never been solved.
+    # Image size [width, height] the intrinsics above were solved at. A
+    # camera matrix is only valid at one size; None until a calibration ran.
+    calib_image_size: list[int] | None = None
+
+    # ── landmark groups: the tiles the calibration looks at ──
+    # Each group is a set of printed landmarks that do not move against each
+    # other (`markermap/`): its dictionary, id range, tile layout, the sizes
+    # as designed and the print scale. The ONLY thing entered by hand — and a
+    # size error scales every distance the solver reports by the same factor,
+    # so the print scale is measured, not assumed. See `_default_landmark_groups`
+    # for the platform's tiles, the documented example.
+    landmark_groups: list[dict[str, Any]] = field(default_factory=_default_landmark_groups)
+    # The group glued to the turntable: the one the rig is calibrated on.
+    calib_group: str = "platform"
+    # True once a geometry calibration has been applied (set by
+    # calibration.apply). Persisted so the UI can show a "not calibrated"
+    # warning on a fresh rig that has never been solved.
     calibrated: bool = False
     # `rig_id` (see below) of the mechanics the calibration was solved on.
     # None for a calibration that predates the stamp. When it differs from
@@ -267,26 +310,46 @@ class ModelState:
     # existed, or with other encoder zeros. Not persisted.
     calibration_status: str = "none"
     calibration_stale_reason: str = ""
-    # True while a ChArUco calibration sweep runs (commands; not persisted).
+    # True while a calibration run is under way (commands; not persisted).
     calibration_running: bool = False
-    # Calibration internals persisted for the post-calibration "Test accuracy"
-    # check: the hand-eye X (camera↔arm) and the board-in-world reference pose
-    # Z_ref, each as {"rvec": [...], "t": [...]}. None until a calibration runs.
+    # Where a run is: {"phase": sweep|solving|done|refused|failed, "done",
+    # "total", "message"} (runtime only).
+    calib_progress: dict[str, Any] | None = None
+    # The camera's mount on the arm, X (camera frame -> EL frame), as
+    # {"rvec": [...], "t": [...]}. None until a calibration runs.
     calib_extrinsic: dict[str, Any] | None = None
-    calib_board_world: dict[str, Any] | None = None
-    # EL-axis correction solved by the hand-eye refine: the real elevation
-    # axis is tilted / offset relative to the ideal Rz·Ry model. Stored as
-    # {"rvec": [rx, 0, rz], "t": [px, 0, pz]} and inserted before the EL
-    # rotation in every FK chain (rig.build_rig_graph). None = ideal axis.
+    # The tile map the calibration solved (`markermap.core.MarkerMap.to_json`)
+    # and its placement in the world (map frame -> world, {"rvec", "t"}) —
+    # together what locates the camera from a photograph of the platform.
+    # `calib_map_world` stands where the single board's `calib_board_world`
+    # stood; a state file from that calibration has neither, and is reported
+    # as needing calibration (`_calibration_verdict`).
+    calib_map: dict[str, Any] | None = None
+    calib_map_world: dict[str, Any] | None = None
+    # `landmark_key` of the group the map was solved with: other tile sizes
+    # are other tiles.
+    calib_landmarks: dict[str, Any] | None = None
+    # The solver's account of the applied calibration (`calibration.report_of`):
+    # held-out prediction error per ring, what each term buys, what was turned
+    # away and why. Persisted with it. `calib_last_run` is the same for the
+    # last run of this session whether or not it was applied — a refused run
+    # says why there (runtime only).
+    calib_report: dict[str, Any] | None = None
+    calib_last_run: dict[str, Any] | None = None
+    # EL-axis correction solved by the calibration: the real elevation axis is
+    # tilted relative to the ideal Rz·Ry model. Stored as {"rvec": [rx, 0, 0],
+    # "t": [0, 0, 0]} and inserted before the EL rotation in every FK chain
+    # (rig.build_rig_graph). None = ideal axis.
     rocker_correction: dict[str, Any] | None = None
-    # AZ-encoder first-harmonic correction [a_c, a_s] in degrees:
-    # az_true = az + a_c·sin(az) + a_s·cos(az) (AS5600 magnet eccentricity).
-    # Applied by every FK consumer via calibration.az_encoder_corrected.
-    # None = encoder taken as exact.
+    # AZ-encoder harmonics [h0, h1, h2, h3] in degrees:
+    # az_true = az + h0·sin(az) + h1·cos(az) + h2·sin(2az) + h3·cos(2az)
+    # (AS5600 magnet eccentricity). Applied on the calibrated pose path
+    # (geom/pose.py) while ORBITER_AZ_HARMONIC_ENABLED is on, and solved only
+    # then. None = encoder taken as exact.
     az_encoder_correction: list[float] | None = None
-    # EL encoder scale k (el_true = k·el) from the refine. Also absorbs a
-    # linear camera-bracket sag about the EL axis (identical signature).
-    # None = exact (1.0).
+    # EL encoder scale k (el_true = k·el) solved by the calibration. Also
+    # absorbs a linear camera-bracket sag about the EL axis (identical
+    # signature). None = exact (1.0).
     el_encoder_scale: float | None = None
     # Last "Test accuracy" result — a human string for the UI (runtime only).
     calib_test_msg: str = ""
@@ -429,6 +492,18 @@ class ModelState:
     def _calibration_verdict(self) -> tuple[str, str]:
         if not self.calibrated:
             return "none", ""
+        if not self.calib_map or not self.calib_map_world:
+            # A state file from the single-board calibration this server no
+            # longer has: its numbers load, but nothing here can check or
+            # reproduce them, so the rig is to be calibrated again.
+            return "stale", (
+                "solved by the single-board calibration, which this server no longer "
+                "has — calibrate on the tile map")
+        then_tiles = self.calib_landmarks
+        now_tiles = next((landmark_key(g) for g in self.landmark_groups
+                          if isinstance(g, dict) and g.get("name") == self.calib_group), None)
+        if then_tiles and now_tiles != then_tiles:
+            return "stale", "solved with other tiles than the landmark group now configured"
         if not self.calib_rig_id or self.calib_rig_id != self.rig_id:
             return "stale", (
                 f"solved on rig {self.calib_rig_id or 'unknown (unstamped)'}, this "

@@ -290,46 +290,6 @@ def test_fetch_photo_retries_a_busy_phone_with_the_same_id(phone: FakePhone) -> 
     assert phone.shots == {}
 
 
-def test_calibration_refuses_an_unlocked_node_before_moving(
-    phone: FakePhone, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import calibration
-
-    moved: list[Any] = []
-
-    async def move(**kwargs: Any) -> None:
-        moved.append(kwargs)
-
-    monkeypatch.setattr(calibration.esp, "move_and_await", move)
-    phone.mode = "metering"
-    with pytest.raises(camera_io.ShotError, match="not locked"):
-        asyncio.run(calibration.run_calibration(poses=[(0.0, 10.0)] * 3))
-    assert moved == []
-
-
-def test_calibration_skips_one_lost_photo_but_stops_on_a_dead_camera(
-    phone: FakePhone, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import calibration
-
-    async def move(**_kwargs: Any) -> None:
-        return None
-
-    shots = iter([camera_io.ShotError("wifi"), None, camera_io.ShotError("wifi"),
-                  camera_io.ShotError("wifi")])
-
-    async def capture(*_args: Any) -> None:
-        outcome = next(shots)
-        if outcome is not None:
-            raise outcome
-        return None  # board not detected
-
-    monkeypatch.setattr(calibration.esp, "move_and_await", move)
-    monkeypatch.setattr(calibration, "_capture_one", capture)
-    with pytest.raises(RuntimeError, match="failed at 2 poses in a row"):
-        asyncio.run(calibration.run_calibration(poses=[(0.0, 10.0)] * 6))
-
-
 def test_a_scan_refuses_to_start_without_a_camera(phone: FakePhone) -> None:
     previous = model.arm_radius_mm
     model.update(camera_url="", arm_radius_mm=max(previous, 100.0))

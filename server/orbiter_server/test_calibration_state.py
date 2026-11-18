@@ -15,7 +15,13 @@ import commands
 import scan_task
 from config import settings
 from geom.rig_model import rig_identity
-from orbiter_model import CALIBRATION_FIELDS, ModelState, model, motor_signature
+from orbiter_model import (
+    CALIBRATION_FIELDS,
+    ModelState,
+    landmark_key,
+    model,
+    motor_signature,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +35,10 @@ def _calibrated(state: ModelState, rig: str | None) -> None:
         calibrated=True, calib_rig_id=rig, arm_radius_mm=292.2,
         camera_offset_mm=41.0, turntable_axis=(3.0, 0.0),
         calib_extrinsic={"rvec": [0.1, 0.0, 0.0], "t": [1.0, 2.0, 3.0]},
-        calib_board_world={"rvec": [0.0, 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
+        calib_map_world={"rvec": [0.0, 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
+        calib_map={"schema": "orbiter.markermap", "name": "platform", "landmarks": []},
+        calib_landmarks=landmark_key(state.landmark_groups[0]),
+        calib_report={"ok": True},
         rocker_correction={"rvec": [0.01, 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
         el_encoder_scale=1.02, az_encoder_correction=[0.1, 0.2],
         calib_test_msg="dR 0.1 deg", camera_fx=1234.0,

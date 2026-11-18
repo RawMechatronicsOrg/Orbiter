@@ -7,7 +7,8 @@ anything themselves.
 
 Out of scope for v0.1: the parent project's photogrammetry job orchestration.
 The surviving command surface drives the two-axis turntable, captures photos
-(manual or motion-planned), and runs ChArUco hand-eye geometry calibration.
+(manual or motion-planned), and runs the geometry calibration on the marker
+map of tiles (calibration.py).
 """
 
 from __future__ import annotations
@@ -121,37 +122,39 @@ async def _cmd_set_camera_preset(args: dict[str, Any]) -> dict[str, Any]:
     return {"camera_preset": name}
 
 
-#: ChArUco board geometry fields the UI can set, with the coercion to apply.
-#: These are already persisted model fields (see PERSISTED_FIELDS) consumed by
-#: calibration.py's `_board_spec_from_model`.
-_BOARD_PARAM_COERCE: dict[str, Callable[[Any], Any]] = {
-    "charuco_squares_x": lambda v: int(v),
-    "charuco_squares_y": lambda v: int(v),
-    "charuco_square_length_mm": lambda v: float(v),
-    "charuco_marker_length_mm": lambda v: float(v),
-    "aruco_dict_id": lambda v: int(v),
-}
+async def _cmd_set_landmark_groups(args: dict[str, Any]) -> dict[str, Any]:
+    """Set the landmark groups the tile map is built from — what is printed
+    and stuck on the rig (Machine config → Tile map).
 
+    Payload: `{groups: [{name, kind, dictionary, id_first, id_last, squares,
+    square_mm, marker_mm, print_scale, prefix}, ...], calib_group?: name}`.
+    Sizes are the sheet's as DESIGNED; `print_scale` is what the printer made
+    of them (the sheet's 100 mm bar measures 94 mm: 0.94) — the solver works
+    with their product, the size on the paper. `calib_group` names the group
+    glued to the turntable, the one the rig is calibrated on.
 
-async def _cmd_set_board_params(args: dict[str, Any]) -> dict[str, Any]:
-    """Update the ChArUco calibration board spec used by calibration.py.
-
-    Payload (all optional — only keys present are applied):
-      `charuco_squares_x`, `charuco_squares_y` (int),
-      `charuco_square_length_mm`, `charuco_marker_length_mm` (float),
-      `aruco_dict_id` (int — a cv2.aruco.DICT_* constant).
-    Types are coerced; a value that won't coerce raises CommandError.
+    Refused with the reason when the groups cannot make a map (an unknown
+    dictionary, a marker larger than its square, two groups claiming the same
+    ids). Changing the tiles of the calibrated group makes the calibration
+    stale: it was solved with other tiles.
     """
-    patch: dict[str, Any] = {}
-    for key, coerce in _BOARD_PARAM_COERCE.items():
-        if key in args:
-            try:
-                patch[key] = coerce(args[key])
-            except (TypeError, ValueError) as exc:
-                raise CommandError(f"set_board_params: bad {key!r}: {exc}") from exc
-    if patch:
-        model.update(**patch)
-    return {"ok": True}
+    import calibration
+
+    busy = model.busy_reason()
+    if busy:
+        raise CommandError(f"set_landmark_groups: {busy}")
+    try:
+        groups = calibration.normalise_groups(args.get("groups"))
+    except ValueError as exc:
+        raise CommandError(f"set_landmark_groups: {exc}") from exc
+    names = [g["name"] for g in groups]
+    calib_group = str(args.get("calib_group", model.calib_group))
+    if calib_group not in names:
+        raise CommandError(
+            f"set_landmark_groups: the rig is calibrated on group {calib_group!r}, "
+            f"which is not among {', '.join(names)}")
+    model.update(landmark_groups=groups, calib_group=calib_group)
+    return {"landmark_groups": groups, "calib_group": calib_group}
 
 
 # ── binocular pair (camserver) ─────────────────────────────────────────────
@@ -398,49 +401,70 @@ async def _cmd_set_stereo_rig(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _cmd_calibrate_geometry(args: dict[str, Any]) -> dict[str, Any]:
-    """Run a ChArUco hand-eye sweep and return derived rig geometry.
+    """Calibrate the rig on the tile map: sweep the EMPTY platform, photograph
+    it at each stop, solve the machine, the tile map and the camera together
+    (`calibration.run`) — or, with `run`, solve the photographs of a sweep
+    already made (`calibration.resolve`).
 
     Body fields (all optional):
-      * `apply` (bool, default `True`) — write the derived geometry into
-        `model` after solving. Set to `False` for a dry run.
-      * `preset` (`"fast"` | `"normal"` | `"full"`, default `"fast"`) — accuracy
-        preset selecting the sweep pose set (see `calibration.poses_for_preset`).
-        Higher accuracy = denser ring + more elevations = longer sweep.
+      * `preset` (`"full"` | `"quick"`, default `"full"`) — the sweep:
+        three elevation rings by twelve azimuths plus repeats, or the least
+        that is still worth solving (see `calibration.PRESETS`).
+      * `run` (str) — instead of sweeping, solve the saved run of this name
+        again: the bare name of its folder under `{storage}/calibrations`.
+        Nothing moves and nothing is photographed — no camera, no lease, the
+        rig may be off — and the EL zero is not asked for. `preset` is then
+        ignored.
+      * `apply` (bool, default `True`) — write the result into the model.
+        `False` is a dry run: the report comes back and nothing changes.
 
-    Errors propagate as `CommandError` (UI surfaces them).
+    Returns the solver's report (`calibration.report_of`). A run that cannot
+    give a calibration — a degenerate set of photographs, a dead camera, a
+    result the solver's gate does not accept, a `run` that is not a saved
+    run — is a `CommandError` carrying the reason; a rig another client is
+    driving is `EspHeld`.
     """
     import calibration
 
     busy = model.busy_reason()
     if busy:
         raise CommandError(f"calibrate_geometry: {busy}")
-    if not model.encoder_zero_initialized:
+    # `run` given at all means "do not sweep": a null or a number there is a
+    # mistake to be told about, never a reason to start moving the rig.
+    saved = args.get("run")
+    if "run" in args and not isinstance(saved, str):
+        raise CommandError("calibrate_geometry: `run` is the name of a saved run's folder")
+    if saved is None and not model.encoder_zero_initialized:
         raise CommandError(
             "the EL encoder zero is not set — the sweep moves to absolute "
             "elevations, and an unzeroed encoder reads an arbitrary angle. "
             "Level the arm and press Zero EL (Machine config → Step 2) first."
         )
     do_apply = bool(args.get("apply", True))
-    preset = str(args.get("preset", "fast"))
-    poses = calibration.poses_for_preset(preset)
-    # The angles the solve uses are relative to these — record them as the
-    # sweep starts (re-zeroing is refused while it runs).
-    zeros = dict(model.encoder_zero) or None
-    motors = motor_signature(model.motor_cal)
+    preset = str(args.get("preset", "full"))
+    global _calibration_task
     model.update(calibration_running=True)
     try:
-        result = await calibration.run_calibration(poses=poses)
-    except RuntimeError as exc:
+        _calibration_task = asyncio.current_task()
+        try:
+            if saved is not None:
+                return await calibration.resolve(saved, do_apply=do_apply)
+            return await calibration.run(preset=preset, do_apply=do_apply)
+        finally:
+            # Past this point there is no run left for Stop to end.
+            _calibration_task = None
+    except asyncio.CancelledError:
+        if not _calibration_stopped.is_set():
+            raise                      # not the Stop command: a real cancellation
+        asyncio.current_task().uncancel()   # type: ignore[union-attr]
+        raise CommandError("calibrate_geometry: stopped") from None
+    except EspHeld:
+        raise                          # keeps who holds the rig, for the UI
+    except RuntimeError as exc:        # CalibrationRefused, CameraError, EspError
         raise CommandError(f"calibrate_geometry: {exc}") from exc
     finally:
+        _calibration_stopped.clear()
         model.update(calibration_running=False)
-    if do_apply:
-        calibration.apply_result(result)
-        model.update(calib_encoder_zero=zeros, calib_motor_cal=motors)
-    out = calibration.result_dict(result)
-    out["applied"] = do_apply
-    out["preset"] = preset
-    return out
 
 
 #: The task running a geometry-calibration sweep, so `stop` can end it — the
@@ -448,6 +472,26 @@ async def _cmd_calibrate_geometry(args: dict[str, Any]) -> dict[str, Any]:
 #: otherwise carry on to its next pose.
 _calibration_task: asyncio.Task[Any] | None = None
 _calibration_stopped = asyncio.Event()
+
+
+async def shutdown_calibration(timeout_s: float = 10.0) -> None:
+    """End a calibration run in flight — for the server's shutdown, while the
+    rig link is still up: the run's own teardown switches the light off and
+    gives the lease back, which it cannot do once the link is closed."""
+    task = _calibration_task
+    if task is None or task.done():
+        return
+    _calibration_stopped.set()
+    task.cancel()
+    await asyncio.wait({task}, timeout=timeout_s)
+
+
+def _not_during_calibration(what: str) -> None:
+    """The sweep pairs each photograph with the angles the rig stood at, and
+    arrives at every stop from one side: a move or a shot from the operator
+    in between would spoil the stop it lands on."""
+    if model.calibration_running:
+        raise CommandError(f"{what}: a geometry calibration is running — Stop ends it")
 
 
 async def _cmd_reset_calibration(_args: dict[str, Any]) -> dict[str, Any]:
@@ -543,6 +587,7 @@ def _angle(args: dict[str, Any], key: str) -> float | None:
 async def _cmd_move(args: dict[str, Any]) -> dict[str, Any]:
     """Absolute move `{az?, el?}` (deg). EL must lie in its travel — the
     firmware would answer 400, refuse it here with the range in the message."""
+    _not_during_calibration("move")
     az = _angle(args, "az")
     el = _angle(args, "el")
     if az is None and el is None:
@@ -558,6 +603,7 @@ async def _cmd_jog(args: dict[str, Any]) -> dict[str, Any]:
     An EL jog that would leave the travel stops at the limit instead; one
     that starts outside it (an unzeroed encoder reads anything) is refused
     unless it ends inside."""
+    _not_during_calibration("jog")
     axis = str(args.get("axis", "")).lower()
     if axis not in ("az", "el"):
         raise CommandError("jog: axis must be 'az' or 'el'")
@@ -779,6 +825,7 @@ async def _cmd_reboot_firmware(_args: dict[str, Any]) -> dict[str, Any]:
 # ── scan commands (async server-side tasks) ────────────────────────────────
 
 async def _cmd_take_shot(_args: dict[str, Any]) -> dict[str, Any]:
+    _not_during_calibration("take_shot")
     return await scan_task.take_shot()
 
 
@@ -945,10 +992,11 @@ async def _cmd_stop_scan(_args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _cmd_test_calibration_accuracy(_args: dict[str, Any]) -> dict[str, Any]:
-    """Capture at the CURRENT pose, detect the board, and compare the optical
-    board-in-world pose to the calibrated reference — reports the delta
-    (rotation° / translation mm). Result also lands in `model.calib_test_msg`
-    and the log panel. Needs a prior calibration (for the reference)."""
+    """Photograph at the CURRENT pose, locate the camera from the tiles in
+    view, and compare with where the calibrated machine puts it from the two
+    encoder angles — reports the difference (mm / degrees). Result also lands
+    in `model.calib_test_msg` and the log panel. Needs a calibration, and the
+    platform's tiles in view."""
     import calibration
     return await calibration.test_accuracy()
 
@@ -989,7 +1037,7 @@ _COMMANDS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
     "set_render_pref": _cmd_set_render_pref,
     "set_camera_url": _cmd_set_camera_url,
     "set_camera_preset": _cmd_set_camera_preset,
-    "set_board_params": _cmd_set_board_params,
+    "set_landmark_groups": _cmd_set_landmark_groups,
     "set_endpoints": _cmd_set_endpoints,
     "set_stereo_rig": _cmd_set_stereo_rig,
     "calibrate_geometry": _cmd_calibrate_geometry,

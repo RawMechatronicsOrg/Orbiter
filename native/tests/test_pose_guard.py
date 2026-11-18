@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from orbiter_native.cvcore import BoardSpec, Intrinsics, build_board
-from orbiter_server import calibration
+from orbiter_server import charuco
 
 K = Intrinsics(fx=1000.0, fy=1000.0, cx=960.0, cy=540.0, dist=(0.0,) * 5)
 
@@ -30,7 +30,7 @@ def _view(board, n: int = 12):
 def test_a_sound_view_still_solves() -> None:
     board = build_board(BoardSpec(8, 10, 44.1, 32.634, cv2.aruco.DICT_5X5_100))
     corners, ids = _view(board)
-    out = calibration.estimate_board_pose_disambiguated(corners, ids, board, K, np.eye(3))
+    out = charuco.estimate_board_pose_disambiguated(corners, ids, board, K, np.eye(3))
     assert out is not None
     R, t, _ = out
     assert np.isfinite(R).all() and np.isfinite(t).all()
@@ -46,7 +46,7 @@ def test_a_nan_candidate_is_no_candidate(monkeypatch) -> None:
         return 2, [nan3, nan3], [nan3, nan3], np.zeros((2, 1))
 
     monkeypatch.setattr(cv2, "solvePnPGeneric", broken)
-    assert calibration.estimate_board_pose_disambiguated(
+    assert charuco.estimate_board_pose_disambiguated(
         corners, ids, board, K, np.eye(3)) is None
 
 
@@ -61,5 +61,5 @@ def test_one_good_candidate_beside_a_nan_one_is_kept(monkeypatch) -> None:
         return n + 1, list(rvecs) + [nan3], list(tvecs) + [nan3], err
 
     monkeypatch.setattr(cv2, "solvePnPGeneric", half_broken)
-    out = calibration.estimate_board_pose_disambiguated(corners, ids, board, K, np.eye(3))
+    out = charuco.estimate_board_pose_disambiguated(corners, ids, board, K, np.eye(3))
     assert out is not None and np.isfinite(out[0]).all()

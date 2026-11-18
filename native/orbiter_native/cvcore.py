@@ -1,15 +1,16 @@
-"""Adapter onto the server's calibration numerics.
+"""Adapter onto the server's single-board ChArUco numerics.
 
 Everything ChArUco-shaped in this app goes through here, so there is exactly
 one place that knows how to reach into the sibling `orbiter-server` package.
 
-Why import it rather than reimplement: `orbiter_server/calibration.py` already
+Why import it rather than reimplement: `orbiter_server/charuco.py` already
 carries the detection and pose code with its hard-won details — notably the
 flat-board planar-PnP ambiguity, where `solvePnP` flips between two solutions
 and shows up as a ~10-30° rotation error with only a modest translation error.
-Writing a second copy of that here would eventually disagree with the one the
-calibration actually uses, and the disagreement would be invisible until a
-solve came out wrong.
+Writing a second copy of that here would eventually disagree with the first,
+and the disagreement would be invisible until a solve came out wrong. (The
+server no longer calibrates its rig with this code — it uses the marker map,
+`markermap/` — and keeps `charuco.py` for this workbench.)
 
 The functions used are pure — they take a board and intrinsics as arguments and
 never read the server's global model — so calling them from a desktop app is
@@ -37,14 +38,17 @@ try:
     # is load-bearing, not decorative; do not "clean it up".
     import orbiter_server  # noqa: F401
 
-    from calibration import (  # type: ignore[import-not-found]
+    # `charuco` is what is left of the server's single-board calibration,
+    # kept for this workbench: the server itself now calibrates on the marker
+    # map of tiles (`markermap/`), and `Intrinsics` is that module's class.
+    from charuco import (  # type: ignore[import-not-found]
         BoardSpec,
         Intrinsics,
-        _build_board,
         detect_board,
         estimate_board_pose,
         estimate_board_pose_disambiguated,
     )
+    from charuco import build_board as _build_board  # type: ignore[import-not-found]
 except ImportError as exc:  # pragma: no cover - environment problem, not logic
     raise ImportError(f"{exc}\n\n{_IMPORT_HINT}") from exc
 
@@ -66,7 +70,7 @@ def build_board(spec: BoardSpec):
 
 
 def charuco_detect(gray: np.ndarray, board):
-    """(corners, ids) or (None, None). Wraps `calibration.detect_board`,
+    """(corners, ids) or (None, None). Wraps `charuco.detect_board`,
     which already returns (None, None) below four corners."""
     return detect_board(gray, board)
 

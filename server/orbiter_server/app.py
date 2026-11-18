@@ -10,9 +10,9 @@ The app brings up:
   * the scan-task autosave loop.
 
 The kit deliberately excludes the live triangulator and the photogrammetry
-job orchestration found in the parent research rig. The ChArUco hand-eye
-geometry calibration *is* included here (see calibration.py and the
-`calibrate_geometry` command).
+job orchestration found in the parent research rig. The geometry calibration
+*is* included here — on the marker map of tiles (see calibration.py,
+markermap/ and the `calibrate_geometry` command).
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 import camera_adapter
 import camera_io
+import commands
 import discovery
 import scan_task
 from camera_stream import stream as camera_stream
@@ -72,6 +73,7 @@ async def lifespan(_app: FastAPI):
         # A scan or a calibration sweep in flight ends first, while the rig
         # link is still up: its teardown switches the rig's light and laser
         # off and gives the control lease back.
+        await commands.shutdown_calibration()
         await scan_task.shutdown()
         await scan_task.stop_autosave()
         await camera_io.monitor.stop()

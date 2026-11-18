@@ -231,9 +231,23 @@ async def fetch_photo(el_deg: float | None = None) -> bytes:
 
     Raises `CameraError` (`ShotError` on a capture node) when no photo was
     taken — the caller fails the shot, it never gets a blank stand-in."""
+    return (await fetch_photo_with_record())[0]
+
+
+async def fetch_photo_with_record() -> tuple[bytes, dict[str, Any] | None]:
+    """`fetch_photo`, with the capture node's shot record beside the bytes
+    (None on IP Webcam, which has none). The record is where a node says what
+    it knows about the frame — the calibration reads the camera's intrinsics
+    from it when the node reports them."""
     if await is_capture_node():
         return await _node_photo()
-    return await fetch_webcam_photo()
+    return await fetch_webcam_photo(), None
+
+
+async def capabilities() -> dict[str, Any]:
+    """The capture node's ``GET /capabilities`` for the open camera. Raises
+    `CameraError` when there is no camera URL or the node does not answer."""
+    return await _capabilities(_require_base())
 
 
 async def fetch_webcam_photo() -> bytes:
@@ -517,14 +531,15 @@ def shot_summary(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _node_photo() -> bytes:
-    """One photo off the capture node: shoot, pull, free the phone's copy.
-    Retries reuse the shot id until the phone says the shot itself failed."""
+async def _node_photo() -> tuple[bytes, dict[str, Any]]:
+    """One photo off the capture node, with its shot record: shoot, pull,
+    free the phone's copy. Retries reuse the shot id until the phone says the
+    shot itself failed."""
     shot_id = new_shot_id("photo")
     for attempt in range(1, _PHOTO_ATTEMPTS + 1):
         try:
             await trigger_shot(shot_id, {"source": "orbiter-server fetch_photo"})
-            jpeg, _record = await fetch_shot(shot_id)
+            jpeg, record = await fetch_shot(shot_id)
             break
         except ShotError as exc:
             if attempt == _PHOTO_ATTEMPTS or not exc.retryable:
@@ -535,7 +550,7 @@ async def _node_photo() -> bytes:
                 shot_id = new_shot_id("photo")
             await asyncio.sleep(_PHOTO_BACKOFF_S * attempt)
     await release_shot(shot_id)
-    return jpeg
+    return jpeg, record
 
 
 async def _capabilities(base: str) -> dict[str, Any]:
