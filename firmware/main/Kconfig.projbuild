@@ -24,21 +24,40 @@ menu "Orbiter Configuration"
 
     config ORBITER_WIFI_SSID
         string "WiFi SSID"
-        default "your-ssid"
+        default ""
         help
-            The SSID of the Wi-Fi network the device should join.
+            The SSID of the Wi-Fi network the device should join, up to 32
+            bytes. Used only while no credentials are stored on the device:
+            POST /wifi stores a network in NVS, and that one wins. Leave empty
+            to build an image without a network: it raises its own access
+            point at boot and is set up from a phone.
 
     config ORBITER_WIFI_PASSWORD
         string "WiFi password"
-        default "your-password"
+        default ""
         help
-            Password for the Wi-Fi network. Leave empty for an open network.
+            Password for the Wi-Fi network, 8 to 63 characters. Leave empty
+            for an open network.
 
     config ORBITER_WIFI_MAX_RETRY
         int "WiFi max retry count"
         default 10
         help
-            Number of reconnect attempts before backing off and waiting.
+            Quick retries after a failed join before the device raises its
+            own access point (and retries the network every 30 s from there).
+            The access point also comes up after 30 s without an address,
+            however many retries are left.
+
+    config ORBITER_AP_PASSWORD
+        string "Access point password"
+        default "orbiter-setup"
+        help
+            WPA2 password of the device's own access point, 8 to 63
+            characters. The access point is named Orbiter-XXXX (the last two
+            bytes of the MAC) and comes up when the device cannot join a
+            Wi-Fi network. Whoever joins it has the whole HTTP API, firmware
+            update included: change the default on a rig that leaves the
+            bench.
 
     config ORBITER_HTTP_PORT
         int "HTTP server port"
@@ -60,6 +79,27 @@ menu "Orbiter Configuration"
         help
             Upper limit of the elevation axis, in degrees (90 = arm vertical).
             Hard-enforced by /move.
+
+    config ORBITER_POSE_LOG_HZ
+        int "Pose log sample rate (Hz)"
+        range 10 400
+        default 200
+        help
+            How often the pose log reads both encoders for GET /poses
+            (docs/SWEEP.md). Each sample holds the encoder bus about 1 ms,
+            so 200 Hz leaves it free four fifths of the time; above 400 Hz
+            the other readers (moves, /state, the pose stream) would wait
+            for it more than they get it.
+
+    config ORBITER_POSE_LOG_LEN
+        int "Pose log length (samples)"
+        range 256 2048
+        default 1024
+        help
+            Samples the pose log keeps, 24 bytes of RAM each. A caller that
+            polls less often than LEN / HZ seconds (about 5 s at the
+            defaults) loses samples and sees the gap. At least 256, the
+            most one GET /poses returns.
 
     config ORBITER_AS5600_I2C_TRACE
         bool "Verbose AS5600 I2C trace (UART)"

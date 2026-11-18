@@ -22,8 +22,17 @@ typedef enum {
 #define STEPPER_MAX_STEP_HZ  10000u
 
 /**
- * Initialise GPIO and timers for both axes.
- * Must be called before any other stepper function.
+ * Drive ENABLE to its inactive level (HIGH — both drivers off) and nothing
+ * else. Needs no other initialisation, so app_main calls it first thing:
+ * until the pin is driven it floats, and an A4988 reads a floating ENABLE as
+ * "on". Safe to call again at any time the drivers should be off.
+ */
+void stepper_hold_disabled(void);
+
+/**
+ * Initialise GPIO and timers for both axes. Leaves the drivers off.
+ * Must be called before any other stepper function except
+ * stepper_hold_disabled().
  */
 void stepper_init(void);
 

@@ -26,6 +26,17 @@ static QueueHandle_t      s_q;            /* depth 1 */
 static SemaphoreHandle_t  s_snap_mtx;     /* protects s_snap */
 static mr_snapshot_t      s_snap;         /* current/last */
 static volatile bool      s_busy;         /* set on submit, cleared on done */
+static volatile mr_kind_t s_busy_kind;    /* what the busy slot holds */
+/*
+ * Stop request for the task in the slot (motion_runner_cancel). Set and
+ * cleared on the caller's side only — cancel sets it, the next submit clears
+ * it — so a request that arrives while the task is still queued is not lost
+ * when the runner picks the task up.
+ */
+static volatile bool      s_cancel;
+
+/* How often a jog in flight looks for a stop request. */
+#define JOG_CANCEL_POLL_MS 20
 static volatile uint32_t  s_next_id = 1;  /* monotonic, starts at 1 (0 reserved) */
 
 /* ── Helpers ────────────────────────────────────────────────────────────── */
@@ -38,6 +49,7 @@ const char *motion_runner_status_str(mr_status_t s)
         case MR_STATUS_DONE_OK:      return "done";
         case MR_STATUS_DONE_ERR:     return "error";
         case MR_STATUS_DONE_TIMEOUT: return "timeout";
+        case MR_STATUS_CANCELLED:    return "cancelled";
         default:                     return "unknown";
     }
 }
@@ -92,7 +104,7 @@ static void run_move(uint32_t id, const mr_cmd_t *cmd)
     esp_err_t ret = motion_move(cmd->u.move.az_deg, cmd->u.move.el_deg,
                                 cmd->u.move.has_az, cmd->u.move.has_el,
                                 cmd->u.move.az_hz_max, cmd->u.move.el_hz_max,
-                                cmd->u.move.timeout_ms, &final);
+                                cmd->u.move.timeout_ms, &s_cancel, &final);
     uint32_t dur = (uint32_t)(esp_timer_get_time() / 1000ULL - t0);
     uint64_t now_ms = esp_timer_get_time() / 1000ULL;
 
@@ -106,6 +118,9 @@ static void run_move(uint32_t id, const mr_cmd_t *cmd)
     } else if (ret == ESP_ERR_TIMEOUT) {
         status     = MR_STATUS_DONE_TIMEOUT;
         status_str = "timeout";
+    } else if (ret == ESP_ERR_NOT_FINISHED) {
+        status     = MR_STATUS_CANCELLED;
+        status_str = "cancelled";
     } else {
         status     = MR_STATUS_DONE_ERR;
         status_str = "error";
@@ -124,16 +139,28 @@ static void run_jog(uint32_t id, const mr_cmd_t *cmd)
 {
     uint64_t t0 = esp_timer_get_time() / 1000ULL;
 
-    stepper_enable();
-    esp_err_t ret = stepper_move(cmd->u.jog.axis,
-                                 cmd->u.jog.steps,
-                                 cmd->u.jog.dir,
-                                 cmd->u.jog.step_hz);
-    if (ret == ESP_OK) {
-        /* Block until the stepper finishes; this runs on the runner task
+    bool cancelled = s_cancel;      /* stopped while still queued: do not even enable */
+    esp_err_t ret = ESP_OK;
+    if (!cancelled) {
+        stepper_enable();
+        ret = stepper_move(cmd->u.jog.axis,
+                           cmd->u.jog.steps,
+                           cmd->u.jog.dir,
+                           cmd->u.jog.step_hz);
+    }
+    if (ret == ESP_OK && !cancelled) {
+        /* Wait until the stepper finishes; this runs on the runner task
          * (priority 5) — NOT on httpd's worker — so httpd stays responsive
-         * to /state polls and other requests during the jog. */
-        stepper_wait(cmd->u.jog.axis, 0);
+         * to /state polls and other requests during the jog. The wait is in
+         * slices so a stop request can end it: the pulses are stopped here,
+         * on the task that waits for them. */
+        while (stepper_wait(cmd->u.jog.axis, JOG_CANCEL_POLL_MS) == ESP_ERR_TIMEOUT) {
+            if (s_cancel) {
+                stepper_stop(cmd->u.jog.axis);
+                cancelled = true;
+                break;
+            }
+        }
     }
 
     uint32_t dur = (uint32_t)(esp_timer_get_time() / 1000ULL - t0);
@@ -143,7 +170,10 @@ static void run_jog(uint32_t id, const mr_cmd_t *cmd)
 
     const char *status_str;
     mr_status_t status;
-    if (ret == ESP_OK) {
+    if (cancelled) {
+        status     = MR_STATUS_CANCELLED;
+        status_str = "cancelled";
+    } else if (ret == ESP_OK) {
         status     = MR_STATUS_DONE_OK;
         status_str = "done";
     } else if (ret == ESP_ERR_INVALID_STATE) {
@@ -172,16 +202,26 @@ static void run_motor_cal(uint32_t id, const mr_cmd_t *cmd)
     uint64_t t0 = esp_timer_get_time() / 1000ULL;
     stepper_axis_t axis = cmd->u.motor_cal.axis;
 
-    motion_set_motors(true);
-    esp_err_t ret = motorcal_run(axis);
+    /* Stopped while still queued: the calibration never starts and the
+     * drivers stay as they are. */
+    esp_err_t ret = ESP_FAIL;
+    if (!s_cancel) {
+        motion_set_motors(true);
+        ret = motorcal_run(axis);
+    }
+    /* A run ended by motion_runner_cancel is "cancelled"; one ended by
+     * motorcal_cancel alone (POST /motor/calibrate/cancel) stays an "error"
+     * with the message "cancelled", as it always was. */
+    mr_status_t status = ret == ESP_OK ? MR_STATUS_DONE_OK
+                       : s_cancel      ? MR_STATUS_CANCELLED
+                       :                 MR_STATUS_DONE_ERR;
 
     uint32_t dur = (uint32_t)(esp_timer_get_time() / 1000ULL - t0);
     xSemaphoreTake(s_snap_mtx, portMAX_DELAY);
     s_snap.result.motor_cal.axis        = axis;
     s_snap.result.motor_cal.duration_ms = dur;
     xSemaphoreGive(s_snap_mtx);
-    snap_update_status(ret == ESP_OK ? MR_STATUS_DONE_OK : MR_STATUS_DONE_ERR,
-                       esp_timer_get_time() / 1000ULL);
+    snap_update_status(status, esp_timer_get_time() / 1000ULL);
 
     motorcal_phase_t phase;
     char msg[96];
@@ -196,7 +236,7 @@ static void run_motor_cal(uint32_t id, const mr_cmd_t *cmd)
              axis == STEPPER_AZ ? "az" : "el", motorcal_phase_name(phase), msg,
              (unsigned long)dur, (double)r.steps_per_deg, (double)r.max_speed_dps,
              r.dir_sign);
-    log_bus_emit_task(id, ret == ESP_OK ? "done" : "error", inner);
+    log_bus_emit_task(id, motion_runner_status_str(status), inner);
 }
 
 /* ── Runner task ────────────────────────────────────────────────────────── */
@@ -263,7 +303,9 @@ uint32_t motion_runner_submit(const mr_cmd_t *cmd)
     /* Reserve the slot BEFORE assigning id so two concurrent submits can't
      * both think they got accepted. xQueueSend with timeout 0 + s_busy gate
      * gives us atomicity since the underlying queue is depth-1. */
-    s_busy = true;
+    s_cancel    = false;    /* a stop request belongs to the task it was sent for */
+    s_busy_kind = cmd->kind;
+    s_busy      = true;
 
     mr_queued_t qd;
     qd.id  = s_next_id++;
@@ -295,3 +337,29 @@ bool motion_runner_snapshot(mr_snapshot_t *out)
     xSemaphoreGive(s_snap_mtx);
     return true;
 }
+
+mr_kind_t motion_runner_cancel(uint32_t wait_ms)
+{
+    if (!s_q || !s_busy) return MR_KIND_NONE;
+
+    mr_kind_t kind = s_busy_kind;
+    s_cancel = true;
+
+    /*
+     * A move and a jog watch s_cancel themselves. A calibration watches its
+     * own flag, which it clears as it starts — so ask it on every round until
+     * the slot is free: a request sent once could fall into that gap.
+     */
+    const TickType_t step  = pdMS_TO_TICKS(5) ? pdMS_TO_TICKS(5) : 1;
+    const TickType_t limit = pdMS_TO_TICKS(wait_ms);
+    for (TickType_t waited = 0; ; waited += step) {
+        if (motorcal_active()) motorcal_cancel();
+        if (!s_busy || waited >= limit) break;
+        vTaskDelay(step);
+    }
+    return kind;
+}
+
+bool motion_runner_busy(void) { return s_busy; }
+
+mr_kind_t motion_runner_busy_kind(void) { return s_busy ? s_busy_kind : MR_KIND_NONE; }

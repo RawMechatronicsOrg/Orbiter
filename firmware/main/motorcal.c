@@ -741,6 +741,30 @@ static void cal_load(stepper_axis_t axis)
              r->dir_sign, r->has_profile ? "yes" : "no");
 }
 
+esp_err_t motorcal_set_manual(stepper_axis_t axis, float steps_per_deg, int8_t dir_sign)
+{
+    if (motorcal_active()) return ESP_ERR_INVALID_STATE;
+    bool set_ratio = steps_per_deg != 0.0f;
+    if (set_ratio && !(steps_per_deg >= MOTORCAL_MANUAL_SPD_MIN && steps_per_deg <= MOTORCAL_MANUAL_SPD_MAX))
+        return ESP_ERR_INVALID_ARG;
+    if (!set_ratio && dir_sign == 0) return ESP_ERR_INVALID_ARG;
+
+    portENTER_CRITICAL(&s_res_lk);
+    motorcal_result_t *r = &s_res[axis];
+    if (set_ratio) {
+        r->steps_per_deg        = steps_per_deg;
+        r->steps_per_deg_coarse = steps_per_deg;
+        r->valid                = true;
+    }
+    if (dir_sign != 0) r->dir_sign = (dir_sign < 0) ? -1 : 1;
+    portEXIT_CRITICAL(&s_res_lk);
+
+    cal_save(axis);
+    LOGX_EMIT_I(TAG, "%s: set by hand -> %.4f steps/deg, dir_sign=%d",
+                AXIS_NAMES[axis], (double)s_res[axis].steps_per_deg, s_res[axis].dir_sign);
+    return ESP_OK;
+}
+
 void motorcal_init(void)
 {
     cal_load(STEPPER_AZ);

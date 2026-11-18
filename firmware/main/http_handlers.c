@@ -12,12 +12,24 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "motorcal.h"
+#include "lights.h"
+#include "wifi_mgr.h"
+#include "control.h"
+#include "pose_sampler.h"
+#include "lwip/sockets.h"   /* setsockopt + TCP_NODELAY for GET /poses */
 #include "esp_app_format.h"
+#include "esp_app_desc.h"
+#include "esp_task_wdt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 static const char *TAG = "http";
+
+/* Names the holder of the control lease on a state-changing request (control.h). */
+#define OWNER_HEADER "X-Orbiter-Owner"
 
 /* ── Minimal JSON helpers (no external deps) ────────────────────────────── */
 
@@ -43,10 +55,14 @@ esp_err_t handler_options(httpd_req_t *req)
 {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin",  "*");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, " OWNER_HEADER);
     httpd_resp_send(req, NULL, 0);
     return ESP_OK;
 }
+
+static void (*s_on_served)(void);
+
+void http_handlers_on_served(void (*cb)(void)) { s_on_served = cb; }
 
 /** Send JSON string with given HTTP status code. */
 static esp_err_t send_json(httpd_req_t *req, const char *json, int status)
@@ -62,7 +78,9 @@ static esp_err_t send_json(httpd_req_t *req, const char *json, int status)
     }
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, json);
+    esp_err_t err = httpd_resp_sendstr(req, json);
+    if (err == ESP_OK && s_on_served) s_on_served();
+    return err;
 }
 
 /** Extract float value for "key" from flat JSON string. Returns false if not found. */
@@ -109,6 +127,206 @@ static bool json_str(const char *json, const char *key, char *out, size_t len)
     return true;
 }
 
+static bool json_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+/** Four hex digits at p into *out. */
+static bool json_hex4(const char *p, uint32_t *out)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if      (c >= '0' && c <= '9') v |= (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (uint32_t)(c - 'A' + 10);
+        else return false;      /* also stops at the end of the body */
+    }
+    *out = v;
+    return true;
+}
+
+/**
+ * Where the value of "key" starts (past the colon and any whitespace), NULL
+ * if the body has no such key. It is the first "key" followed by a colon: the
+ * same text can also be another key's value.
+ */
+static const char *json_value(const char *json, const char *key)
+{
+    char needle[48];
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+
+    const char *p = json;
+    for (;;) {
+        p = strstr(p, needle);
+        if (!p) return NULL;
+        p += strlen(needle);
+        while (json_ws(*p)) p++;
+        if (*p == ':') break;
+    }
+    p++;
+    while (json_ws(*p)) p++;
+    return p;
+}
+
+/** A whole JSON object, not the first half of one: `{` ... `}`, whitespace aside. */
+static bool json_is_object(const char *body)
+{
+    const char *first = body, *last = body + strlen(body);
+    while (json_ws(*first)) first++;
+    while (last > first && json_ws(last[-1])) last--;
+    return *first == '{' && last > first + 1 && last[-1] == '}';
+}
+
+/**
+ * String value for "key" with its JSON escapes decoded, for values that must
+ * arrive exact (an SSID, a password — json_str would cut them at the first
+ * escaped quote, and truncates silently). Returns the decoded length, or -1
+ * if the key is missing, its value is not a string, is malformed, decodes to
+ * a NUL, or does not fit in len - 1 bytes.
+ */
+static int json_str_decoded(const char *json, const char *key, char *out, size_t len)
+{
+    const char *p = json_value(json, key);
+    if (!p || *p++ != '"') return -1;
+
+    size_t n = 0;
+    while (*p != '"') {
+        uint32_t c = (unsigned char)*p++;
+        bool code_point = false;                /* c came from a \uXXXX escape */
+        if (c < 0x20) return -1;                /* raw control character, or the body ended */
+        if (c == '\\') {
+            char e = *p++;
+            switch (e) {
+                case '"': case '\\': case '/': c = (unsigned char)e; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                case 'u': {
+                    if (!json_hex4(p, &c)) return -1;
+                    p += 4;
+                    if (c >= 0xD800 && c <= 0xDBFF) {       /* surrogate pair */
+                        uint32_t lo;
+                        if (p[0] != '\\' || p[1] != 'u' || !json_hex4(p + 2, &lo) ||
+                            lo < 0xDC00 || lo > 0xDFFF) return -1;
+                        p += 6;
+                        c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+                    } else if (c >= 0xDC00 && c <= 0xDFFF) {
+                        return -1;
+                    }
+                    if (c == 0) return -1;
+                    code_point = true;
+                    break;
+                }
+                default: return -1;
+            }
+        }
+        /* Bytes of the request pass through as they are; a decoded code point
+         * goes out as UTF-8. */
+        char   utf8[4];
+        size_t k;
+        if (!code_point || c < 0x80) {
+            utf8[0] = (char)c; k = 1;
+        } else if (c < 0x800) {
+            utf8[0] = (char)(0xC0 | (c >> 6));
+            utf8[1] = (char)(0x80 | (c & 0x3F)); k = 2;
+        } else if (c < 0x10000) {
+            utf8[0] = (char)(0xE0 | (c >> 12));
+            utf8[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+            utf8[2] = (char)(0x80 | (c & 0x3F)); k = 3;
+        } else {
+            utf8[0] = (char)(0xF0 | (c >> 18));
+            utf8[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+            utf8[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+            utf8[3] = (char)(0x80 | (c & 0x3F)); k = 4;
+        }
+        if (n + k > len - 1) return -1;
+        memcpy(out + n, utf8, k);
+        n += k;
+    }
+    out[n] = '\0';
+    return (int)n;
+}
+
+/** Copy `in` into `out` as the inside of a JSON string (quotes, backslashes, control characters). */
+static void json_escape(const char *in, char *out, size_t len)
+{
+    size_t n = 0;
+    for (; *in && n + 7 <= len; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c == '"' || c == '\\') {
+            out[n++] = '\\';
+            out[n++] = (char)c;
+        } else if (c < 0x20) {
+            n += (size_t)snprintf(out + n, len - n, "\\u%04x", c);
+        } else {
+            out[n++] = (char)c;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* ── Control lease (control.h) ──────────────────────────────────────────── */
+
+/*
+ * Longest lease_fields() output. Owner and label hold no control characters
+ * (lease_owner_ok, lease_label_ok), so escaping at most doubles them; the
+ * rest is the key names and a number of seconds.
+ */
+#define LEASE_FIELDS_MAX ((LEASE_OWNER_MAX + LEASE_LABEL_BYTES) * 2 + 48)
+
+/*
+ * `"owner":"...","label":"...","expires_in_s":N` for a held lease, written
+ * in place: `out` must have room for LEASE_FIELDS_MAX + 1 bytes. Returns the
+ * length written.
+ */
+static int lease_fields(const lease_info_t *l, char *out, size_t len)
+{
+    if (len < LEASE_FIELDS_MAX + 1) { out[0] = '\0'; return 0; }
+
+    int n = snprintf(out, len, "\"owner\":\"");
+    json_escape(l->owner, out + n, len - (size_t)n);
+    n += (int)strlen(out + n);
+    n += snprintf(out + n, len - (size_t)n, "\",\"label\":\"");
+    json_escape(l->label, out + n, len - (size_t)n);
+    n += (int)strlen(out + n);
+    n += snprintf(out + n, len - (size_t)n, "\",\"expires_in_s\":%lu",
+                  (unsigned long)l->expires_in_s);
+    return n;
+}
+
+/* `{"status":"<status>", <lease fields>}` — the answer to a claim, and the 409 of a refusal. */
+static esp_err_t send_lease(httpd_req_t *req, const char *status, const lease_info_t *l, int code)
+{
+    char buf[LEASE_FIELDS_MAX + 48];
+    int n = snprintf(buf, sizeof(buf), "{\"status\":\"%s\",", status);
+    n += lease_fields(l, buf + n, sizeof(buf) - (size_t)n);
+    snprintf(buf + n, sizeof(buf) - (size_t)n, "}");
+    return send_json(req, buf, code);
+}
+
+/*
+ * The gate for every request that moves, switches on, stores or reboots.
+ * While a lease is held the request must name its holder in X-Orbiter-Owner;
+ * if it does not, this sends 409 "held" and returns true — the handler then
+ * returns without doing anything. With no lease held it is always false, and
+ * no header is needed.
+ *
+ * Never call it on the way to stopping or switching something off.
+ */
+static bool lease_denied(httpd_req_t *req)
+{
+    char owner[LEASE_OWNER_MAX + 1];
+    /* A header too long for the buffer cannot be the holder's name. */
+    bool named = httpd_req_get_hdr_value_str(req, OWNER_HEADER, owner, sizeof(owner)) == ESP_OK;
+
+    lease_info_t holder;
+    if (control_allows(named ? owner : NULL, &holder)) return false;
+    send_lease(req, "held", &holder, 409);
+    return true;
+}
+
 static const char *state_str(motion_state_t s)
 {
     switch (s) {
@@ -122,6 +340,32 @@ static const char *state_str(motion_state_t s)
 
 /* ── GET /health ────────────────────────────────────────────────────────── */
 
+/* The Board wiring choice in menuconfig — the one stepper.c and lights.c take
+ * their pin maps from. */
+#if CONFIG_ORBITER_BOARD_SIMPLE
+#define BOARD_NAME "simple"
+#else
+#define BOARD_NAME "wired"
+#endif
+
+/* Why the chip last restarted, as GET /health reports it. */
+static const char *reset_reason_str(void)
+{
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:  return "power_on";
+        case ESP_RST_EXT:      return "external_pin";
+        case ESP_RST_SW:       return "software";
+        case ESP_RST_PANIC:    return "panic";
+        case ESP_RST_INT_WDT:  return "interrupt_watchdog";
+        case ESP_RST_TASK_WDT: return "task_watchdog";
+        case ESP_RST_WDT:      return "watchdog";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_DEEPSLEEP: return "deep_sleep";
+        case ESP_RST_SDIO:     return "sdio";
+        default:               return "unknown";
+    }
+}
+
 esp_err_t handler_health(httpd_req_t *req)
 {
     uint8_t mac[6];
@@ -129,7 +373,29 @@ esp_err_t handler_health(httpd_req_t *req)
     esp_chip_info_t chip;
     esp_chip_info(&chip);
 
-    char buf[320];
+    /* Every light mode lights.c knows, by the names POST /light accepts. */
+    char light_modes[96];
+    size_t n = 0;
+    light_modes[0] = '\0';
+    for (int m = 0; m < LIGHT_MODE_COUNT && n < sizeof(light_modes); m++) {
+        n += (size_t)snprintf(light_modes + n, sizeof(light_modes) - n, "%s\"%s\"",
+                              m ? "," : "", lights_mode_str((light_mode_t)m));
+    }
+
+    /*
+     * `capabilities` is what a client may use on this rig without guessing.
+     * Each entry is taken from the code that implements it: the light modes
+     * from lights.c, OTA from the partition table actually flashed (a board
+     * still on the single-app table has no slot to update into), the
+     * elevation travel from the limits POST /move enforces.
+     */
+    /* What is running, from the descriptor the build embeds in the image:
+     * the version (git describe of the tree it was built from) and when it
+     * was compiled — a tree with uncommitted changes gives the same version
+     * for different builds, the compile time tells them apart. */
+    const esp_app_desc_t *app = esp_app_get_description();
+
+    char buf[960];
     snprintf(buf, sizeof(buf),
         "{"
         "\"status\":\"ok\","
@@ -140,13 +406,38 @@ esp_err_t handler_health(httpd_req_t *req)
         "\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
         "\"free_heap_bytes\":%lu,"
         "\"uptime_ms\":%llu,"
-        "\"idf_version\":\"%s\""
+        "\"reset_reason\":\"%s\","
+        "\"idf_version\":\"%s\","
+        "\"api_version\":%d,"
+        "\"firmware_version\":\"%s\","
+        "\"firmware_built\":\"%s %s\","
+        "\"board\":\"%s\","
+        "\"wifi_mode\":\"%s\","
+        "\"capabilities\":{"
+            "\"lights\":{\"modes\":[%s]},"
+            "\"laser\":true,"
+            "\"ota\":%s,"
+            "\"wifi_config\":true,"
+            "\"control_lease\":true,"
+            "\"stop\":true,"
+            "\"poses\":{\"hz\":%d,\"len\":%d},"
+            "\"elevation\":{\"min_deg\":%d,\"max_deg\":%d}"
+        "}"
         "}",
         chip.revision, chip.cores,
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
         (unsigned long)esp_get_free_heap_size(),
         (unsigned long long)(esp_timer_get_time() / 1000ULL),
-        esp_get_idf_version());
+        reset_reason_str(),
+        esp_get_idf_version(),
+        ORBITER_API_VERSION,
+        app->version, app->date, app->time,
+        BOARD_NAME,
+        wifi_mgr_mode_str(wifi_mgr_mode()),
+        light_modes,
+        esp_ota_get_next_update_partition(NULL) ? "true" : "false",
+        CONFIG_ORBITER_POSE_LOG_HZ, CONFIG_ORBITER_POSE_LOG_LEN,
+        CONFIG_ORBITER_EL_MIN_DEG, CONFIG_ORBITER_EL_MAX_DEG);
 
     ESP_LOGI(TAG, "GET /health");
     return send_json(req, buf, 200);
@@ -203,11 +494,16 @@ esp_err_t handler_state(httpd_req_t *req)
             el.valid ? "true" : "false", (double)el.steps_per_deg, (double)el.max_speed_dps, el.dir_sign);
     }
 
-    char buf[1280];
-    snprintf(buf, sizeof(buf),
+    /* The control lease goes last and is written straight into the buffer:
+     * this handler is polled constantly and already the heaviest on the httpd
+     * stack, so the lease gets room in `buf` instead of a buffer of its own. */
+    char buf[1280 + LEASE_FIELDS_MAX + 32];
+    int n = snprintf(buf, sizeof(buf),
         "{"
         "\"state\":\"%s\","
         "\"motors_enabled\":%s,"
+        "\"light\":\"%s\","
+        "\"laser\":%s,"
         "\"spinning_az\":%s,"
         "\"spinning_el\":%s,"
         "\"azimuth\":{\"angle_deg\":%.3f},"
@@ -223,10 +519,12 @@ esp_err_t handler_state(httpd_req_t *req)
             "\"status\":\"%s\","
             "\"result\":%s"
         "},"
-        "\"motor_cal\":%s"
-        "}",
+        "\"motor_cal\":%s,"
+        "\"control\":",
         state_str(state),
         motion_motors_enabled() ? "true" : "false",
+        lights_mode_str(lights_mode()),
+        lights_laser() ? "true" : "false",
         motion_spinning_az() ? "true" : "false",
         motion_spinning_el() ? "true" : "false",
         (double)pos.az_deg, (double)pos.el_deg,
@@ -238,10 +536,146 @@ esp_err_t handler_state(httpd_req_t *req)
         motion_runner_status_str(snap.status),
         runner_result,
         motor_cal);
+    if (n < 0 || (size_t)n + LEASE_FIELDS_MAX + 8 > sizeof(buf))
+        return send_json(req, "{\"status\":\"error\",\"message\":\"state too long\"}", 500);
+
+    /* {"owner":null} when the lease is free, else its holder. */
+    lease_info_t lease;
+    control_info(&lease);
+    if (lease.held) {
+        buf[n++] = '{';
+        n += lease_fields(&lease, buf + n, sizeof(buf) - (size_t)n);
+        snprintf(buf + n, sizeof(buf) - (size_t)n, "}}");
+    } else {
+        snprintf(buf + n, sizeof(buf) - (size_t)n, "{\"owner\":null}}");
+    }
 
     ESP_LOGI(TAG, "GET /state → AZ=%.2f EL=%.2f %s",
              pos.az_deg, pos.el_deg, state_str(state));
     return send_json(req, buf, 200);
+}
+
+/* ── GET /poses ─────────────────────────────────────────────────────────── */
+
+/*
+ * The pose log (pose_sampler.h): the encoder samples after `after`, the rig's
+ * events, this boot's id, and the two ESP times of a clock exchange. Contract
+ * and the reasons behind it in docs/SWEEP.md. Read-only, so no lease.
+ *
+ * The clock exchange is the delicate part. The phone notes t1 before it sends
+ * and t4 once the WHOLE reply is in; for the exchange to be fair, t2 must be
+ * taken as the request arrives and t3 as the last of the reply leaves — the
+ * time spent in between, formatting samples included, is then the rig's and
+ * not the wire's. So t2 is the handler's first statement, and t3 goes at the
+ * END of the body: `"t3_us"` is the last key. Everything before it is sent
+ * first; then t3 is taken and the tail — `],"boot":N,"t3_us":N}` — goes out
+ * framed as the last chunk together with the chunked encoding's terminating
+ * zero chunk, in ONE write: one small segment after t3, as the request was
+ * one small segment before t2. (JSON keys have no order; the reply reads the
+ * same.)
+ *
+ * The reply is sent in chunks as it is formatted — 256 samples are ~16 KB,
+ * too much for one buffer on this chip — and the samples are copied out of
+ * the ring a few at a time, so the sampler's lock is never held across a
+ * send. The span the reply reports and its first samples are taken under one
+ * lock (pose_sampler_begin), so a caller that is behind always gets samples.
+ * If later ones are overwritten while the reply is going out (a caller ~5 s
+ * behind on a slow link), the list ends there: the reply's `first` is sent
+ * already, and the next poll shows the gap the way SWEEP.md describes.
+ *
+ * TCP_NODELAY goes on the socket: the response leaves in many small writes,
+ * and with Nagle's algorithm each one after the first waits for the phone to
+ * acknowledge the one before — up to a delayed ACK, tens of ms that would
+ * land between t3 and t4 and skew the clock fit.
+ *
+ * The query is parsed straight from the URI, so a client's own extra keys (a
+ * cache-buster) cost nothing, however long; httpd bounds the URI itself.
+ */
+#define POSES_BATCH     16      /* samples copied out per lock: 640 bytes on the stack */
+#define POSES_CHUNK     1400    /* reply bytes per chunk, about one TCP segment */
+
+/* Make room for `need` more bytes in the chunk buffer, sending it if it lacks them. */
+static bool poses_room(httpd_req_t *req, char *buf, size_t *used, size_t need)
+{
+    if (POSES_CHUNK - *used >= need) return true;
+    if (httpd_resp_send_chunk(req, buf, (ssize_t)*used) != ESP_OK) return false;
+    *used = 0;
+    return true;
+}
+
+/* All of `n` bytes, raw, after the headers httpd_resp_send_chunk has sent. */
+static bool poses_send_raw(httpd_req_t *req, const char *p, size_t n)
+{
+    while (n > 0) {
+        int k = httpd_send(req, p, n);
+        if (k <= 0) return false;
+        p += k;
+        n -= (size_t)k;
+    }
+    return true;
+}
+
+esp_err_t handler_poses(httpd_req_t *req)
+{
+    int64_t t2_us = esp_timer_get_time();
+
+    pose_query_t q;
+    const char *qs = strchr(req->uri, '?');
+    if (!pose_query_parse(qs ? qs + 1 : NULL, &q))
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"after and max must be non-negative integers\"}", 400);
+
+    int nodelay = 1;
+    setsockopt(httpd_req_to_sockfd(req), IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+    int64_t  first, last;
+    uint64_t from;
+    uint32_t left;
+    pose_sample_t batch[POSES_BATCH];
+    uint32_t got = pose_sampler_begin(&q, &first, &last, &from, &left, batch, POSES_BATCH);
+
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_type(req, "application/json");
+
+    char buf[POSES_CHUNK];
+    size_t used = pose_json_head(buf, sizeof(buf), t2_us, CONFIG_ORBITER_POSE_LOG_HZ, first, last);
+
+    bool first_item = true;
+    for (;;) {
+        for (uint32_t i = 0; i < got; i++) {
+            if (!poses_room(req, buf, &used, POSE_JSON_SAMPLE_MAX)) return ESP_FAIL;
+            used += pose_json_sample(buf + used, sizeof(buf) - used, &batch[i], first_item);
+            first_item = false;
+        }
+        if (left == 0) break;
+        got = pose_sampler_copy(from, batch, left < POSES_BATCH ? left : POSES_BATCH);
+        if (got == 0) break;                        /* overwritten meanwhile: end here */
+        from += got;
+        left -= got;
+    }
+
+    if (!poses_room(req, buf, &used, POSE_JSON_MID_MAX)) return ESP_FAIL;
+    used += pose_json_mid(buf + used, sizeof(buf) - used);
+
+    pose_event_t ev[POSE_EVENTS_LEN];
+    uint32_t n_ev = pose_sampler_events(ev);
+    for (uint32_t i = 0; i < n_ev; i++) {
+        if (!poses_room(req, buf, &used, POSE_JSON_EVENT_MAX)) return ESP_FAIL;
+        used += pose_json_event(buf + used, sizeof(buf) - used, &ev[i], i == 0);
+    }
+    /* Everything but the tail goes now (and with it the headers: the head is
+     * never empty), so only the tail is left to go after t3. */
+    if (httpd_resp_send_chunk(req, buf, (ssize_t)used) != ESP_OK) return ESP_FAIL;
+
+    char tail[POSE_JSON_TAIL_MAX];
+    char last_write[POSE_JSON_TAIL_MAX + 16];
+    size_t tl = pose_json_tail(tail, sizeof(tail), pose_sampler_boot(), esp_timer_get_time());
+    int n = snprintf(last_write, sizeof(last_write), "%x\r\n%s\r\n0\r\n\r\n", (unsigned)tl, tail);
+    if (n <= 0 || (size_t)n >= sizeof(last_write) || !poses_send_raw(req, last_write, (size_t)n))
+        return ESP_FAIL;
+
+    if (s_on_served) s_on_served();
+    return ESP_OK;
 }
 
 /* ── POST /move ─────────────────────────────────────────────────────────── */
@@ -255,6 +689,8 @@ esp_err_t handler_state(httpd_req_t *req)
  */
 esp_err_t handler_move(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[256];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -333,6 +769,7 @@ esp_err_t handler_motors(httpd_req_t *req)
     p += strlen("\"enabled\"");
     while (*p == ' ' || *p == ':' || *p == ' ') p++;
     bool en = (strncmp(p, "true", 4) == 0);
+    if (en && lease_denied(req)) return ESP_OK;    /* switching off is never refused */
     motion_set_motors(en);
 
     char resp[64];
@@ -341,10 +778,58 @@ esp_err_t handler_motors(httpd_req_t *req)
     return send_json(req, resp, 200);
 }
 
+/* ── POST /light, POST /laser ───────────────────────────────────────────── */
+
+esp_err_t handler_light(httpd_req_t *req)
+{
+    char body[64];
+    if (read_body(req, body, sizeof(body)) < 0)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
+
+    char name[16];
+    light_mode_t mode;
+    if (!json_str(body, "mode", name, sizeof(name)) || !lights_mode_parse(name, &mode))
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"mode must be off, cross, parallel or neutral\"}", 400);
+    if (mode != LIGHT_OFF && lease_denied(req)) return ESP_OK;  /* off is never refused */
+    lights_set_mode(mode);
+
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"mode\":\"%s\"}", lights_mode_str(mode));
+    LOGX_EMIT_I(TAG, "POST /light → %s", lights_mode_str(mode));
+    return send_json(req, resp, 200);
+}
+
+esp_err_t handler_laser(httpd_req_t *req)
+{
+    char body[64];
+    if (read_body(req, body, sizeof(body)) < 0)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
+
+    const char *p = strstr(body, "\"enabled\"");
+    if (p) {
+        p += strlen("\"enabled\"");
+        while (*p == ' ' || *p == ':') p++;
+    }
+    bool on = p && strncmp(p, "true", 4) == 0;
+    if (!on && !(p && strncmp(p, "false", 5) == 0))
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"enabled must be true or false\"}", 400);
+    if (on && lease_denied(req)) return ESP_OK;    /* off is never refused */
+    lights_set_laser(on);
+
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"enabled\":%s}", on ? "true" : "false");
+    LOGX_EMIT_I(TAG, "POST /laser → %s", on ? "on" : "off");
+    return send_json(req, resp, 200);
+}
+
 /* ── POST /zero ─────────────────────────────────────────────────────────── */
 
 esp_err_t handler_zero(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[64];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -373,6 +858,8 @@ esp_err_t handler_zero(httpd_req_t *req)
 
 esp_err_t handler_calibrate(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[128];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -423,6 +910,8 @@ esp_err_t handler_calibrate(httpd_req_t *req)
 
 esp_err_t handler_spin(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[128];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -492,39 +981,176 @@ esp_err_t handler_spin_stop(httpd_req_t *req)
 /*
  * esp_restart() never returns, so it cannot be called inline: the HTTP
  * response would never flush and the caller would just see a dropped
- * connection. Instead the handler acks 200, then a one-shot esp_timer fires
- * the restart ~500 ms later — long enough for the TCP response to leave the
+ * connection. Instead the handler acks 200 and a task of its own restarts
+ * the chip ~500 ms later — long enough for the TCP response to leave the
  * device and for the storage-api proxy to read it.
+ *
+ * Not from an esp_timer callback: on the rig that hung. The restart answered
+ * "rebooting" and never came, because esp_restart() first runs the shutdown
+ * handlers (the Wi-Fi driver's stop among them) and they did not return on
+ * the esp_timer task, which then stayed blocked for good. A plain task does
+ * not hold the timer task; and should a shutdown handler hang all the same,
+ * the task watchdog — put in panic mode just for this — resets the chip.
  */
-static void reboot_timer_cb(void *arg)
+#define RESTART_DELAY_MS        500
+#define RESTART_WATCHDOG_MS     5000
+
+static void restart_task(void *arg)
 {
     (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(RESTART_DELAY_MS));
+
+    const esp_task_wdt_config_t wdt = {
+        .timeout_ms     = RESTART_WATCHDOG_MS,
+        .idle_core_mask = 0,
+        .trigger_panic  = true,
+    };
+    if (esp_task_wdt_reconfigure(&wdt) == ESP_ERR_INVALID_STATE) esp_task_wdt_init(&wdt);
+    esp_task_wdt_add(NULL);     /* this task never feeds it */
+
     esp_restart();
 }
 
-/* Restart ~500 ms from now. ESP_ERR_INVALID_STATE means one is already pending. */
+/*
+ * Restart ~500 ms from now. A second request while one is pending is a no-op.
+ *
+ * A request that asks for a restart has reached the rig, and that is told to
+ * the on-served callback here, before the restart task exists — not only once
+ * the response is out. A fresh OTA image is confirmed by that callback; if the
+ * response were slow to leave, the restart could otherwise come first and the
+ * bootloader would roll a good image back.
+ */
 static esp_err_t schedule_reboot(void)
 {
-    static esp_timer_handle_t reboot_timer = NULL;
-    if (reboot_timer == NULL) {
-        const esp_timer_create_args_t args = {
-            .callback = reboot_timer_cb,
-            .name     = "reboot",
-        };
-        esp_err_t err = esp_timer_create(&args, &reboot_timer);
-        if (err != ESP_OK) return err;
-    }
-    esp_err_t err = esp_timer_start_once(reboot_timer, 500000 /* µs = 500 ms */);
-    return err == ESP_ERR_INVALID_STATE ? ESP_OK : err;
+    if (s_on_served) s_on_served();
+
+    static bool pending = false;    /* only the httpd task comes through here */
+    if (pending) return ESP_OK;
+    if (xTaskCreate(restart_task, "restart", 4096, NULL, 5, NULL) != pdPASS)
+        return ESP_ERR_NO_MEM;
+    pending = true;
+    return ESP_OK;
 }
 
 esp_err_t handler_reboot(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     LOGX_EMIT_W(TAG, "POST /reboot → firmware restart in 500 ms");
     if (schedule_reboot() != ESP_OK)
         return send_json(req,
             "{\"status\":\"error\",\"message\":\"reboot timer create failed\"}", 500);
     return send_json(req, "{\"status\":\"ok\",\"message\":\"rebooting\"}", 200);
+}
+
+/* ── GET /wifi, POST /wifi, POST /wifi/forget ───────────────────────────── */
+
+/*
+ * Which network the rig is on and where its credentials come from. The
+ * password is never reported, by any route.
+ */
+esp_err_t handler_wifi_get(httpd_req_t *req)
+{
+    wifi_mgr_status_t st;
+    wifi_mgr_status(&st);
+
+    /* An SSID is arbitrary bytes: worst case every one of 32 becomes \u00XX. */
+    char ssid[WIFI_MGR_SSID_MAX * 6 + 8], station_ssid[WIFI_MGR_SSID_MAX * 6 + 8];
+    char ap_ssid[WIFI_MGR_SSID_MAX * 6 + 8];
+    json_escape(st.mode == WIFI_MGR_AP ? st.ap_ssid : st.station_ssid, ssid, sizeof(ssid));
+    json_escape(st.station_ssid, station_ssid, sizeof(station_ssid));
+    json_escape(st.ap_ssid, ap_ssid, sizeof(ap_ssid));
+
+    char rssi[16] = "null";
+    if (st.has_rssi) snprintf(rssi, sizeof(rssi), "%d", st.rssi_dbm);
+
+    char buf[896];
+    snprintf(buf, sizeof(buf),
+        "{"
+        "\"mode\":\"%s\","
+        "\"ssid\":\"%s\","
+        "\"ip\":\"%s\","
+        "\"rssi_dbm\":%s,"
+        "\"credentials\":\"%s\","
+        "\"station_ssid\":\"%s\","
+        "\"ap_ssid\":\"%s\","
+        "\"ap_clients\":%d"
+        "}",
+        wifi_mgr_mode_str(st.mode), ssid, st.ip, rssi,
+        wifi_mgr_cred_str(st.credentials), station_ssid, ap_ssid, st.ap_clients);
+    return send_json(req, buf, 200);
+}
+
+/* A reboot would cut a move short, and the NVS write stalls the step timer. */
+static bool axes_busy(void)
+{
+    motion_state_t st = motion_get_state();
+    return st == MOTION_MOVING || st == MOTION_SPINNING || motorcal_active();
+}
+
+/*
+ * POST /wifi {"ssid":"...","password":"..."} — store the network in NVS and
+ * reboot onto it. If the rig cannot join it, it comes back on its own access
+ * point (wifi_mgr.h), so a wrong password is not a lock-out. The password is
+ * neither echoed nor logged.
+ */
+esp_err_t handler_wifi_set(httpd_req_t *req)
+{
+    if (lease_denied(req)) return ESP_OK;
+
+    char body[512];
+    if (read_body(req, body, sizeof(body)) < 0)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
+
+    /* A body cut short must not be stored as a network. */
+    if (!json_is_object(body))
+        return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
+
+    char ssid[WIFI_MGR_SSID_MAX + 1], pass[WIFI_MGR_PASS_MAX + 1];
+    if (json_str_decoded(body, "ssid", ssid, sizeof(ssid)) < 0 ||
+        json_str_decoded(body, "password", pass, sizeof(pass)) < 0)
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"ssid (1-32 bytes) and password "
+            "(8-63 bytes, or empty for an open network) required\"}", 400);
+
+    if (axes_busy())
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"axes are moving, stop them first\"}", 409);
+
+    esp_err_t err = wifi_mgr_store(ssid, pass);
+    if (err == ESP_ERR_INVALID_ARG)
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"ssid must be 1-32 bytes, password "
+            "8-63 bytes without control characters, or empty for an open network\"}", 400);
+    if (err != ESP_OK)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"nvs write failed\"}", 500);
+
+    LOGX_EMIT_W(TAG, "POST /wifi → network \"%s\" stored, restarting in 500 ms", ssid);
+    if (schedule_reboot() != ESP_OK)
+        return send_json(req,
+            "{\"status\":\"ok\",\"message\":\"saved, reboot to join it\"}", 200);
+    return send_json(req, "{\"status\":\"ok\",\"message\":\"saved, rebooting\"}", 200);
+}
+
+/* POST /wifi/forget — erase the stored network and reboot onto the build-time one. */
+esp_err_t handler_wifi_forget(httpd_req_t *req)
+{
+    if (lease_denied(req)) return ESP_OK;
+
+    char body[16];
+    read_body(req, body, sizeof(body));   /* body ignored */
+
+    if (axes_busy())
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"axes are moving, stop them first\"}", 409);
+    if (wifi_mgr_forget() != ESP_OK)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"nvs write failed\"}", 500);
+
+    LOGX_EMIT_W(TAG, "POST /wifi/forget → stored network erased, restarting in 500 ms");
+    if (schedule_reboot() != ESP_OK)
+        return send_json(req,
+            "{\"status\":\"ok\",\"message\":\"forgotten, reboot to apply\"}", 200);
+    return send_json(req, "{\"status\":\"ok\",\"message\":\"forgotten, rebooting\"}", 200);
 }
 
 /* ── POST /ota ──────────────────────────────────────────────────────────── */
@@ -536,10 +1162,11 @@ esp_err_t handler_reboot(httpd_req_t *req)
  *   curl --data-binary @build/orbiter.bin http://<esp-ip>/ota
  *
  * On success that slot becomes the boot partition and the device restarts.
- * The new image starts in PENDING_VERIFY; app_main confirms it once the HTTP
- * server is up, and if that does not happen in time the bootloader goes back
- * to the previous image (see ota_confirm_* in orbiter_main.c). So a build
- * that cannot join Wi-Fi still leaves the device reachable.
+ * The new image starts in PENDING_VERIFY; it is confirmed once it has shown
+ * that the next update can reach it, and if that does not happen in time the
+ * bootloader goes back to the previous image (see ota_confirm_* in
+ * orbiter_main.c). So a build that cannot be reached still leaves the device
+ * on the image that could.
  */
 #define OTA_CHUNK          4096
 #define OTA_MAX_TIMEOUTS   5      /* consecutive recv timeouts before giving up */
@@ -568,6 +1195,8 @@ static bool ota_image_is_ours(const char *head, size_t len)
 
 esp_err_t handler_ota(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     motion_state_t st = motion_get_state();
     if (st == MOTION_MOVING || st == MOTION_SPINNING || motorcal_active())
         return send_json(req,
@@ -650,6 +1279,8 @@ esp_err_t handler_ota(httpd_req_t *req)
  */
 esp_err_t handler_el_sign(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[48];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -699,6 +1330,8 @@ static bool axis_from(const char *s, stepper_axis_t *out)
  */
 esp_err_t handler_motor_calibrate(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[96];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -797,9 +1430,66 @@ esp_err_t handler_motor_calibration(httpd_req_t *req)
     return ret;
 }
 
+/*
+ * POST /motor/calibration {"axis":"az"|"el","steps_per_deg":89.7,"dir_sign":-1}
+ *
+ * Writes an axis's step ratio and/or handedness by hand (either key may be
+ * left out), for a driver or wiring change with the arm on, where the
+ * full-turn run of POST /motor/calibrate cannot be made. The speed ceiling and
+ * the deviation profile are kept.
+ */
+esp_err_t handler_motor_calibration_set(httpd_req_t *req)
+{
+    if (lease_denied(req)) return ESP_OK;
+
+    char body[128];
+    if (read_body(req, body, sizeof(body)) < 0)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
+
+    char axis_str[4] = {0};
+    stepper_axis_t axis;
+    if (!json_str(body, "axis", axis_str, sizeof(axis_str)) || !axis_from(axis_str, &axis))
+        return send_json(req, "{\"status\":\"error\",\"message\":\"axis must be az or el\"}", 400);
+
+    float spd = 0.0f, sign_f = 0.0f;
+    bool has_spd  = json_float(body, "steps_per_deg", &spd);
+    bool has_sign = json_float(body, "dir_sign", &sign_f);
+    /* Written as "not inside" so a NaN from the parser is rejected too. */
+    if (has_spd && !(spd >= MOTORCAL_MANUAL_SPD_MIN && spd <= MOTORCAL_MANUAL_SPD_MAX))
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"steps_per_deg must be 1..2000\"}", 400);
+    if (has_sign && sign_f != 1.0f && sign_f != -1.0f)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"dir_sign must be 1 or -1\"}", 400);
+    if (!has_spd && !has_sign)
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"provide steps_per_deg and/or dir_sign\"}", 400);
+
+    motion_state_t st = motion_get_state();
+    if (st == MOTION_MOVING || st == MOTION_SPINNING || motorcal_active())
+        return send_json(req, "{\"status\":\"busy\"}", 409);
+
+    esp_err_t err = motorcal_set_manual(axis, has_spd ? spd : 0.0f,
+                                        has_sign ? (sign_f < 0.0f ? -1 : 1) : 0);
+    if (err == ESP_ERR_INVALID_STATE) return send_json(req, "{\"status\":\"busy\"}", 409);
+    if (err != ESP_OK)
+        return send_json(req, "{\"status\":\"error\",\"message\":\"not stored\"}", 500);
+
+    motorcal_result_t r;
+    motorcal_result(axis, &r);
+    char resp[128];
+    snprintf(resp, sizeof(resp),
+             "{\"status\":\"ok\",\"axis\":\"%s\",\"steps_per_deg\":%.4f,\"dir_sign\":%d}",
+             axis_str, (double)r.steps_per_deg, r.dir_sign);
+    LOGX_EMIT_I(TAG, "POST /motor/calibration %s → %.4f steps/deg, dir_sign=%d",
+                axis_str, (double)r.steps_per_deg, r.dir_sign);
+    return send_json(req, resp, 200);
+}
+
 /* POST /motor/compensation {"axis":"az"|"el","enabled":true|false} */
 esp_err_t handler_motor_compensation(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[64];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -872,6 +1562,8 @@ esp_err_t handler_test_encoder(httpd_req_t *req)
 
 esp_err_t handler_test_jog(httpd_req_t *req)
 {
+    if (lease_denied(req)) return ESP_OK;
+
     char body[128];
     if (read_body(req, body, sizeof(body)) < 0)
         return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
@@ -928,4 +1620,156 @@ esp_err_t handler_test_jog(httpd_req_t *req)
              "{\"status\":\"accepted\",\"task_id\":%lu}",
              (unsigned long)task_id);
     return send_json(req, resp, 202);
+}
+
+/* ── POST /control/claim, POST /control/release ─────────────────────────── */
+
+/* Lease time when a claim names none. */
+#define CONTROL_TTL_DEFAULT_S 30
+
+/* The owner whose claim was last logged; cleared by a release. */
+static char s_logged_owner[LEASE_OWNER_MAX + 1];
+
+/* An optional true/false: left alone when the key is absent, false (the
+ * return value) only when it is there and is neither. */
+static bool opt_bool(const char *body, const char *key, bool *out)
+{
+    const char *v = json_value(body, key);
+    if (!v) return true;
+    if (strncmp(v, "true", 4) == 0)  { *out = true;  return true; }
+    if (strncmp(v, "false", 5) == 0) { *out = false; return true; }
+    return false;
+}
+
+/*
+ * POST /control/claim {"owner":"<id>","label":"<name>","ttl_s":5..120,"force":false}
+ *
+ * Take the control lease, or renew it — the holder claims again before ttl_s
+ * runs out, that is its heartbeat. 200 with the lease when it is the
+ * caller's now; 409 "held" with the holder's when someone else has it and
+ * `force` is not set.
+ */
+esp_err_t handler_control_claim(httpd_req_t *req)
+{
+    char body[512];
+    if (read_body(req, body, sizeof(body)) < 0 || !json_is_object(body))
+        return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
+
+    char owner[LEASE_OWNER_MAX + 1], label[LEASE_LABEL_BYTES + 1] = "";
+    uint32_t ttl_s = CONTROL_TTL_DEFAULT_S;
+    bool force = false;
+
+    bool ok = json_str_decoded(body, "owner", owner, sizeof(owner)) > 0;
+    /* label, ttl_s and force may be left out; present, they must be right. */
+    if (json_value(body, "label") && json_str_decoded(body, "label", label, sizeof(label)) < 0)
+        ok = false;
+    /* ttl_s: a whole number and nothing else — not 5.9, not 1e2. */
+    const char *v = json_value(body, "ttl_s");
+    if (v) {
+        char *end = (char *)v;
+        unsigned long t = (*v >= '0' && *v <= '9') ? strtoul(v, &end, 10) : 0;
+        if (end == v || !(json_ws(*end) || *end == ',' || *end == '}') || t > LEASE_TTL_MAX_S)
+            ok = false;
+        else
+            ttl_s = (uint32_t)t;
+    }
+    if (!opt_bool(body, "force", &force)) ok = false;
+
+    lease_info_t lease;
+    lease_result_t r = ok ? control_claim(owner, label, ttl_s, force, &lease) : LEASE_BAD_ARG;
+    if (r == LEASE_BAD_ARG)
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"owner (1-32 ASCII characters, no spaces) required; "
+            "label up to 32 characters; ttl_s 5..120; force true or false\"}", 400);
+    if (r == LEASE_HELD)
+        return send_lease(req, "held", &lease, 409);
+
+    /* Renewals come every few seconds: only a change of hands is worth a line. */
+    if (strcmp(s_logged_owner, lease.owner) != 0) {
+        strlcpy(s_logged_owner, lease.owner, sizeof(s_logged_owner));
+        LOGX_EMIT_I(TAG, "POST /control/claim → \"%s\" has control%s", lease.owner,
+                    force ? " (forced)" : "");
+    }
+    return send_lease(req, "ok", &lease, 200);
+}
+
+/*
+ * POST /control/release {"owner":"<id>","force":false}
+ *
+ * Give the lease up. 200 when the caller held it or nobody did; 409 "held"
+ * when someone else does, unless `force`. Nothing is switched off: that is
+ * for a lease that runs out.
+ */
+esp_err_t handler_control_release(httpd_req_t *req)
+{
+    char body[512];
+    if (read_body(req, body, sizeof(body)) < 0 || !json_is_object(body))
+        return send_json(req, "{\"status\":\"error\",\"message\":\"bad body\"}", 400);
+
+    char owner[LEASE_OWNER_MAX + 1];
+    bool force = false;
+    bool ok = json_str_decoded(body, "owner", owner, sizeof(owner)) > 0;
+    if (!opt_bool(body, "force", &force)) ok = false;
+
+    lease_info_t lease;
+    lease_result_t r = ok ? control_release(owner, force, &lease) : LEASE_BAD_ARG;
+    if (r == LEASE_BAD_ARG)
+        return send_json(req,
+            "{\"status\":\"error\",\"message\":\"owner (1-32 ASCII characters, no spaces) required; "
+            "force true or false\"}", 400);
+    if (r == LEASE_HELD)
+        return send_lease(req, "held", &lease, 409);
+
+    s_logged_owner[0] = '\0';
+    LOGX_EMIT_I(TAG, "POST /control/release by \"%s\"%s", owner, force ? " (forced)" : "");
+    return send_json(req, "{\"status\":\"ok\"}", 200);
+}
+
+/* ── POST /stop ─────────────────────────────────────────────────────────── */
+
+/* How long /stop waits for the runner to let go of the task it stopped. */
+#define STOP_WAIT_MS 1000
+
+/*
+ * POST /stop — stop everything that moves: both spins, the move or jog in
+ * flight (or still queued), a running motor calibration. Never refused, lease
+ * or not, and it needs no body. The drivers keep their enable state, the
+ * lights and the laser are not touched.
+ *
+ * It answers once the runner has let go of what it stopped, so `idle: true`
+ * means the next /move is accepted.
+ */
+esp_err_t handler_stop(httpd_req_t *req)
+{
+    char body[16];
+    read_body(req, body, sizeof(body));   /* body ignored */
+
+    bool spin_az = motion_spinning_az(), spin_el = motion_spinning_el();
+    motion_spin_stop(true, true);
+
+    /* A calibration runs on the runner too, so this covers all three kinds. */
+    mr_kind_t kind = motion_runner_cancel(STOP_WAIT_MS);
+    bool idle = !motion_runner_busy();
+
+    /* A task that reached its own end in the same instant was not stopped by
+     * this request: say so only if it really ended as cancelled. */
+    if (kind != MR_KIND_NONE && idle) {
+        mr_snapshot_t snap;
+        motion_runner_snapshot(&snap);
+        if (snap.status != MR_STATUS_CANCELLED) kind = MR_KIND_NONE;
+    }
+
+    char resp[176];
+    snprintf(resp, sizeof(resp),
+             "{\"status\":\"ok\",\"stopped\":{\"move\":%s,\"jog\":%s,\"spin_az\":%s,"
+             "\"spin_el\":%s,\"motor_calibration\":%s},\"idle\":%s}",
+             kind == MR_KIND_MOVE ? "true" : "false",
+             kind == MR_KIND_JOG ? "true" : "false",
+             spin_az ? "true" : "false", spin_el ? "true" : "false",
+             kind == MR_KIND_MOTOR_CAL ? "true" : "false",
+             idle ? "true" : "false");
+    LOGX_EMIT_W(TAG, "POST /stop → %s%s%s%s", spin_az ? "spin AZ " : "", spin_el ? "spin EL " : "",
+                kind != MR_KIND_NONE ? motion_runner_kind_str(kind) : "",
+                (spin_az || spin_el || kind != MR_KIND_NONE) ? "" : "nothing was moving");
+    return send_json(req, resp, 200);
 }

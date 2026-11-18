@@ -31,8 +31,9 @@ CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD=y
 CONFIG_LWIP_MAX_SOCKETS=20
 
 # Firmware updates over Wi-Fi (POST /ota): two OTA slots on the 4 MB flash
-# (partitions.csv). Rollback: an update that does not reach a running HTTP
-# server within OTA_CONFIRM_TIMEOUT_S (orbiter_main.c) boots the old image.
+# (partitions.csv). Rollback: an update that is not reachable — station on a
+# network, or a client on the rig's own access point — within
+# OTA_CONFIRM_TIMEOUT_S (orbiter_main.c) boots the old image.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

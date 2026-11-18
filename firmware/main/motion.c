@@ -3,6 +3,7 @@
 #include "encoder.h"
 #include "motorcal.h"
 #include "log_bus.h"
+#include "pose_sampler.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -99,7 +100,18 @@ static const char *TAG = "motion";
 /* ── State ──────────────────────────────────────────────────────────────── */
 static motion_state_t  s_state = MOTION_IDLE;
 static motion_pos_t    s_pos   = { .az_deg = 0.0f, .el_deg = 0.0f };
-static SemaphoreHandle_t s_move_mutex;   /* prevents concurrent /move calls */
+/*
+ * The axes' gate: a move, or the first of the spins, takes it (never waiting)
+ * and the move's end, or the last spin's stop, gives it back. A binary
+ * semaphore rather than a mutex, because the spins do not end on the task
+ * that started them: POST /spin starts them on httpd, and the control lease
+ * running out stops them from the esp_timer task — FreeRTOS asserts when a
+ * mutex is given by a task that does not hold it. Nothing ever waits on the
+ * gate, so a mutex's priority inheritance never had anything to do.
+ */
+static SemaphoreHandle_t s_move_mutex;
+/* Serialises motion_spin and motion_spin_stop, which run on httpd and the esp_timer task. */
+static SemaphoreHandle_t s_spin_api;
 static SemaphoreHandle_t s_enc_mutex;    /* serialises encoder bus access (pose-tick vs move/state) */
 static bool  s_motors_enabled = false;
 static bool  s_spinning_az    = false;
@@ -284,7 +296,9 @@ static void pose_tick_task(void *arg)
 
 void motion_init(void)
 {
-    s_move_mutex = xSemaphoreCreateMutex();
+    s_move_mutex = xSemaphoreCreateBinary();
+    xSemaphoreGive(s_move_mutex);           /* a binary semaphore starts taken */
+    s_spin_api   = xSemaphoreCreateMutex();
     s_enc_mutex  = xSemaphoreCreateMutex();
     stepper_init();
     calibration_load_from_nvs();
@@ -299,8 +313,8 @@ void motion_init(void)
         LOGX_EMIT_W(TAG, "encoder init failed — closed-loop move unavailable");
     }
 
-    stepper_enable();
-    s_motors_enabled = true;
+    /* The drivers stay disabled after boot (stepper_init leaves ENABLE
+     * inactive). POST /motors or any move energises them. */
 
     /* Pose stream — broadcast az/el/state @~10 Hz to /ws/log subscribers.
      * Priority 4 — deliberately below httpd (5); see pose_tick_task preamble. */
@@ -346,6 +360,39 @@ bool motion_spinning_el(void)
     v = s_spinning_el;
     portEXIT_CRITICAL(&s_spin_lk);
     return v;
+}
+
+/*
+ * The pose log's reading (pose_sampler.c). One lock for both axes, so nothing
+ * gets onto the bus between them and the two reads stay as close together as
+ * the bus allows (three AS5600 transactions each, ~1 ms for the pair). The
+ * time is the middle of the pair: the angles were read within half the window
+ * of it either side, and the caller drops a reading whose window says it was
+ * held up. The step counters are read between the two encoders, which is
+ * near enough the middle too — at a sweep's ~190 steps/s a counter moves
+ * every 5 ms.
+ *
+ * Unlike pose_tick this leaves s_pos alone: it only reads.
+ */
+esp_err_t motion_read_pose(uint32_t wait_ticks, motion_pose_read_t *out)
+{
+    if (xSemaphoreTake(s_enc_mutex, (TickType_t)wait_ticks) != pdTRUE) return ESP_ERR_TIMEOUT;
+
+    float az_raw = 0.0f, el_raw = 0.0f;
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t e = read_axis_raw(ENC_AZ, &az_raw);
+    out->az_steps = stepper_position(STEPPER_AZ);
+    out->el_steps = stepper_position(STEPPER_EL);
+    if (e == ESP_OK) e = read_axis_raw(ENC_EL, &el_raw);
+    int64_t t1 = esp_timer_get_time();
+    xSemaphoreGive(s_enc_mutex);
+    out->window_us = (uint32_t)(t1 - t0);   /* also on failure: how long the bus was ours */
+    if (e != ESP_OK) return e;
+
+    out->t_us      = t0 + (t1 - t0) / 2;
+    out->az_deg    = az_user_from_raw(az_raw);
+    out->el_deg    = el_user_from_raw(el_raw);
+    return ESP_OK;
 }
 
 void motion_zero(bool do_az, bool do_el)
@@ -416,7 +463,7 @@ esp_err_t motion_set_calibration(bool do_az, bool do_el,
 /* Direction of each axis's spin in flight (valid while s_spinning_*). */
 static stepper_dir_t s_spin_dir[2];
 
-esp_err_t motion_spin(stepper_axis_t axis, stepper_dir_t dir, uint32_t step_hz)
+static esp_err_t spin_locked(stepper_axis_t axis, stepper_dir_t dir, uint32_t step_hz)
 {
     bool first_axis;
 
@@ -474,6 +521,11 @@ esp_err_t motion_spin(stepper_axis_t axis, stepper_dir_t dir, uint32_t step_hz)
             xSemaphoreGive(s_move_mutex);
         return ret;
     }
+    /* The pose log's spin event, stamped as the step generator has just
+     * started. A retune or a reversal (above) is no event: the axis spins
+     * throughout. */
+    pose_sampler_event(axis == STEPPER_AZ ? POSE_EV_SPIN_AZ : POSE_EV_SPIN_EL, 1,
+                       esp_timer_get_time());
 
     s_state = MOTION_SPINNING;
     LOGX_EMIT_I(TAG, "spin %s %s @%luHz",
@@ -483,21 +535,24 @@ esp_err_t motion_spin(stepper_axis_t axis, stepper_dir_t dir, uint32_t step_hz)
     return ESP_OK;
 }
 
-void motion_spin_stop(bool stop_az, bool stop_el)
+static void spin_stop_locked(bool stop_az, bool stop_el)
 {
-    bool did_az, did_el;
+    bool did_az, did_el, was_spinning;
 
     portENTER_CRITICAL(&s_spin_lk);
+    was_spinning = s_spinning_az || s_spinning_el;
     did_az = stop_az && s_spinning_az;
     did_el = stop_el && s_spinning_el;
     portEXIT_CRITICAL(&s_spin_lk);
 
     if (did_az) {
         stepper_stop(STEPPER_AZ);
+        pose_sampler_event(POSE_EV_SPIN_AZ, 0, esp_timer_get_time());
         LOGX_EMIT_I(TAG, "spin AZ stopped");
     }
     if (did_el) {
         stepper_stop(STEPPER_EL);
+        pose_sampler_event(POSE_EV_SPIN_EL, 0, esp_timer_get_time());
         LOGX_EMIT_I(TAG, "spin EL stopped");
     }
 
@@ -507,10 +562,40 @@ void motion_spin_stop(bool stop_az, bool stop_el)
     bool none = !s_spinning_az && !s_spinning_el;
     portEXIT_CRITICAL(&s_spin_lk);
 
-    if (none) {
+    /*
+     * The spins held the gate; give it back with the last of them. Only then:
+     * with nothing spinning this call stopped nothing, and the gate — if taken
+     * at all — belongs to a move running on another task. Giving it from here
+     * (a stop request arriving during a move) would hand the axes to a second
+     * mover.
+     */
+    if (was_spinning && none) {
         s_state = MOTION_IDLE;
         xSemaphoreGive(s_move_mutex);
     }
+}
+
+/*
+ * The two entry points, one at a time. They were only ever called from httpd,
+ * which ran them one after the other by itself; the lease expiry now stops the
+ * spins from the esp_timer task too, and a reversal on httpd interleaved with
+ * that stop could leave an axis turning with its flag cleared and the gate
+ * open to a move. Both are quick — no waiting inside — so the lock is held
+ * for microseconds.
+ */
+esp_err_t motion_spin(stepper_axis_t axis, stepper_dir_t dir, uint32_t step_hz)
+{
+    xSemaphoreTake(s_spin_api, portMAX_DELAY);
+    esp_err_t ret = spin_locked(axis, dir, step_hz);
+    xSemaphoreGive(s_spin_api);
+    return ret;
+}
+
+void motion_spin_stop(bool stop_az, bool stop_el)
+{
+    xSemaphoreTake(s_spin_api, portMAX_DELAY);
+    spin_stop_locked(stop_az, stop_el);
+    xSemaphoreGive(s_spin_api);
 }
 
 /* ── Closed-loop move ───────────────────────────────────────────────────── */
@@ -673,8 +758,16 @@ esp_err_t motion_move(float az_deg, float el_deg,
                       bool has_az, bool has_el,
                       uint32_t az_hz_max, uint32_t el_hz_max,
                       uint32_t timeout_ms,
+                      const volatile bool *cancel,
                       motion_pos_t *out)
 {
+    /* Stopped before it began (a stop request overtook a queued move): leave
+     * the drivers as they are — a move that never ran must not enable them. */
+    if (cancel && *cancel) {
+        if (out) *out = s_pos;
+        return ESP_ERR_NOT_FINISHED;
+    }
+
     /* Reject if spinning or another move in progress. */
     if (s_spinning_az || s_spinning_el) return ESP_ERR_INVALID_STATE;
     if (xSemaphoreTake(s_move_mutex, 0) != pdTRUE) return ESP_ERR_INVALID_STATE;
@@ -715,6 +808,13 @@ esp_err_t motion_move(float az_deg, float el_deg,
                 (unsigned long)hz_max_az, (unsigned long)hz_max_el);
 
     for (;;) {
+        /* Asked to stop (POST /stop): leave the loop like any other ending —
+         * the steppers are stopped and the mutex released just below. */
+        if (cancel && *cancel) {
+            result = ESP_ERR_NOT_FINISHED;
+            break;
+        }
+
         /* Read both encoders; keep last value on a failed read. */
         float raw;
         float cur_az = s_pos.az_deg, cur_el = s_pos.el_deg;
@@ -761,7 +861,8 @@ esp_err_t motion_move(float az_deg, float el_deg,
     uint32_t elapsed_ms = (uint32_t)(esp_timer_get_time() / 1000 - t_start);
     LOGX_EMIT_I(TAG, "move done in %lu ms — AZ=%.2f° EL=%.2f° %s",
                 (unsigned long)elapsed_ms, s_pos.az_deg, s_pos.el_deg,
-                result == ESP_OK ? "OK" : result == ESP_ERR_TIMEOUT ? "TIMEOUT" : "FAIL");
+                result == ESP_OK ? "OK" : result == ESP_ERR_TIMEOUT ? "TIMEOUT" :
+                result == ESP_ERR_NOT_FINISHED ? "CANCELLED" : "FAIL");
 
     xSemaphoreGive(s_move_mutex);
     return result;

@@ -77,6 +77,24 @@ void motorcal_init(void);
  */
 esp_err_t motorcal_run(stepper_axis_t axis);
 
+/** Range accepted by motorcal_set_manual() for microsteps per degree. */
+#define MOTORCAL_MANUAL_SPD_MIN 1.0f
+#define MOTORCAL_MANUAL_SPD_MAX 2000.0f
+
+/**
+ * Set an axis's step ratio and/or handedness by hand and persist them, keeping
+ * the rest of the stored calibration (speed ceiling, deviation profile). For a
+ * driver or wiring change with the elevation arm on, where the full-turn run
+ * cannot be made: measure with short open-loop jogs, then write the result.
+ *
+ * @param steps_per_deg  new ratio, or 0 to keep the stored one
+ * @param dir_sign       +1 / -1 (does DIR_CCW make the raw angle grow), or 0
+ *                       to keep the stored one
+ * @return ESP_OK when stored, ESP_ERR_INVALID_STATE while a run is in flight,
+ *         ESP_ERR_INVALID_ARG when nothing is set or the ratio is out of range.
+ */
+esp_err_t motorcal_set_manual(stepper_axis_t axis, float steps_per_deg, int8_t dir_sign);
+
 /** Ask the run in flight to stop at its next tick. No-op when idle. */
 void motorcal_cancel(void);
 

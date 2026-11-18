@@ -64,13 +64,40 @@ static void IRAM_ATTR step_timer_cb(void *arg)
 
 /* ── Public API ─────────────────────────────────────────────────────────── */
 
+void stepper_hold_disabled(void)
+{
+    /*
+     * ENABLE is active LOW, so "off" is the pin driven HIGH. The level goes
+     * into the output latch first and the pad becomes an output second: the
+     * pin passes from floating straight to a driven HIGH and is never driven
+     * LOW on the way, on either board.
+     */
+    gpio_set_level(GPIO_ENABLE, 1);
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << GPIO_ENABLE,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io);
+}
+
 void stepper_init(void)
 {
-    /* Configure all output pins at once */
+    /* Drivers off before anything else here; a no-op after an early
+     * stepper_hold_disabled(), which leaves ENABLE exactly like this. */
+    stepper_hold_disabled();
+
+    /* STEP and DIR. ENABLE is left out on purpose: it is already an output
+     * holding the drivers off, and nothing below may disturb it. Levels go
+     * into the latch before the pads become outputs, as above. */
     uint64_t pin_mask =
         (1ULL << GPIO_STEP_AZ) | (1ULL << GPIO_DIR_AZ) |
-        (1ULL << GPIO_STEP_EL) | (1ULL << GPIO_DIR_EL) |
-        (1ULL << GPIO_ENABLE);
+        (1ULL << GPIO_STEP_EL) | (1ULL << GPIO_DIR_EL);
+
+    gpio_set_level(GPIO_STEP_AZ, 0);
+    gpio_set_level(GPIO_STEP_EL, 0);
 
     gpio_config_t io = {
         .pin_bit_mask = pin_mask,
@@ -80,11 +107,6 @@ void stepper_init(void)
         .intr_type    = GPIO_INTR_DISABLE,
     };
     gpio_config(&io);
-
-    /* Start with drivers disabled */
-    gpio_set_level(GPIO_ENABLE, 1);
-    gpio_set_level(GPIO_STEP_AZ, 0);
-    gpio_set_level(GPIO_STEP_EL, 0);
 
     const gpio_num_t step_pins[2] = { GPIO_STEP_AZ, GPIO_STEP_EL };
     const gpio_num_t dir_pins[2]  = { GPIO_DIR_AZ,  GPIO_DIR_EL  };

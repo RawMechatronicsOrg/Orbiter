@@ -28,6 +28,7 @@ extern "C" {
  */
 
 typedef enum {
+    MR_KIND_NONE      = 0,   /* no task: nothing ran yet, nothing to cancel */
     MR_KIND_MOVE      = 1,
     MR_KIND_JOG       = 2,
     MR_KIND_MOTOR_CAL = 3,   /* motorcal_run on one axis, minutes long */
@@ -39,6 +40,7 @@ typedef enum {
     MR_STATUS_DONE_OK      = 2,
     MR_STATUS_DONE_ERR     = 3,
     MR_STATUS_DONE_TIMEOUT = 4,
+    MR_STATUS_CANCELLED    = 5,   /* stopped by motion_runner_cancel */
 } mr_status_t;
 
 typedef struct {
@@ -95,6 +97,23 @@ uint32_t motion_runner_submit(const mr_cmd_t *cmd);
 /* Snapshot the current/last task state. Always returns true and writes
  * out (id=0 when nothing has run yet). */
 bool motion_runner_snapshot(mr_snapshot_t *out);
+
+/*
+ * Stop the task in the slot — running or still queued — and wait up to
+ * wait_ms for the runner to let go of it. Returns the kind of task it asked
+ * to stop, MR_KIND_NONE if the runner was idle. The task ends with status
+ * "cancelled" (a `task` frame and /state → runner, like any other ending); a
+ * task stopped before it started never touches the drivers.
+ *
+ * Call from one task only, the same one that submits (the httpd worker).
+ */
+mr_kind_t motion_runner_cancel(uint32_t wait_ms);
+
+/* True while a task is queued or running. */
+bool motion_runner_busy(void);
+
+/* The kind of the task queued or running, MR_KIND_NONE while idle. Cheap: no lock. */
+mr_kind_t motion_runner_busy_kind(void);
 
 /* Map status enum → short string used in WS frames + /state. */
 const char *motion_runner_status_str(mr_status_t s);
