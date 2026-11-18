@@ -6,15 +6,32 @@ camera-only photogrammetry pass:
 
 - **Scaner** — live 3D view of the rig, motion controls (jog, absolute
   move, navball), motion-planner (discrete/continuous AZ-EL sweep), scan
-  session controls (new / save / take shot / start scan / stop).
+  session controls (new / save / take shot / start scan / stop). The
+  planner's actions per point include a photo under each rig light (cross,
+  parallel, neutral) and one with the laser line, on a rig that reports
+  those outputs; a running scan says which light the current photo uses.
 - **Library** — list of saved scans with their captured photos, plus
   per-scan "Export SfM priors" (POST `/scans/{sid}/sfm_priors`) and a
-  disabled "Run COLMAP" button reserved for a future release.
+  disabled "Run COLMAP" button reserved for a future release. Its second
+  section, **Phone sessions**, is a read-only monitor of what a phone
+  uploads through the host API (`docs/HOST_API.md`): the sessions, and one
+  of them as its photographs arrive.
+
+The rig can be driven by a phone app at the same time. The top bar says who
+holds the rig's control lease and for how long, offers a confirmed "Take
+over", and always has **STOP**. Next to the Motors toggle sit the flash-LED
+selector and the laser switch, on a rig whose firmware reports those
+outputs. A command the firmware refuses because someone else is driving
+comes back as a dialog naming the holder, not as a generic error.
 
 What was intentionally removed from the upstream `ui/` codebase: the live
 laser-scan panel, the laser-scans Library section, and the laser-points
-overlay. The ChArUco-based geometry calibration was kept (Machine config
-panel → Calibrate from board).
+overlay. The geometry calibration runs on the map of ChArUco tiles glued to
+the platform (Machine config panel → Step 3 · Tile map, Step 4 · Calibrate
+on the tiles): the panel shows the sweep's progress and the solver's
+report — held-out prediction error per elevation ring, the per-frame warp
+check, what was refused and why, and which camera model the solve started
+from.
 
 ## How it talks to the server
 
@@ -25,8 +42,8 @@ browser pushes `command` messages (one channel for mutating state). The
 Library tab is REST: `GET /scans`, `GET /config`,
 `POST /scans/{sid}/sfm_priors`, `DELETE /scans/{sid}`.
 
-In dev (`npm run dev`) Vite proxies `/ws`, `/scans`, `/captures`, `/config`
-to `http://127.0.0.1:8000` so the browser sees a same-origin API. In
+In dev (`npm run dev`) Vite proxies `/ws`, `/scans`, `/captures`, `/config`,
+`/host` to `http://127.0.0.1:8000` so the browser sees a same-origin API. In
 production the bundle hits `http://<host>:8000` directly — same-origin
 deployments are best done with an nginx reverse proxy in front of both.
 

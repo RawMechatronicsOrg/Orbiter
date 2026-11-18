@@ -109,10 +109,13 @@ export function HelpView() {
               calibration stays blocked until the EL zero is set.
             </li>
             <li>
-              <Tag>Calibrate geometry</Tag> (Steps 3–4): set the ChArUco board,
-              pick an accuracy and <Tag>Calibrate from board</Tag>. The rig
-              sweeps poses, detects the board, and solves where the camera sits
-              at each angle.
+              <Tag>Calibrate geometry</Tag> (Steps 3–4): check the{' '}
+              <Tag>Tile map</Tag> (the ChArUco tiles glued to the platform and
+              their printed size), clear the platform, lock the phone camera
+              and press <Tag>Calibrate on the tiles</Tag>. The rig stops at
+              each position, photographs the tiles, and the server solves the
+              machine and the camera together — where the camera sits at each
+              angle.
             </li>
             <li>
               <Tag>Configure & run a scan</Tag> (left bar): set the Motion planner
@@ -139,25 +142,31 @@ export function HelpView() {
             poses, so the exported priors are wrong and reconstruction suffers.
           </p>
           <p>
-            Calibration is a one-time (per setup) ChArUco hand-eye solve. The only
-            thing you enter by hand is the <Tag>ChArUco board spec</Tag> — squares,
-            sizes, dictionary. Accuracy presets trade speed for a denser pose
-            sweep (<Tag>Fine</Tag> = most accurate).
+            Calibration is a one-time (per setup) solve on the map of ChArUco
+            tiles glued to the platform. The only thing you enter by hand is
+            the <Tag>Tile map</Tag> — dictionary, marker ids, tile layout, the
+            designed sizes and the print scale (printed ÷ designed). The{' '}
+            <Tag>Full</Tag> sweep (3 elevation rings × 12 azimuths, 40 photos)
+            is the one to keep; <Tag>Quick</Tag> (18 photos) is a check. The
+            report under the button says how far to trust the result: the
+            camera position predicted for photos the solve never saw, per
+            elevation ring, and anything it refused or left out.
           </p>
           <p>
-            A calibration describes the mechanics it was solved on — the rig
-            model (GLB) the server loads. After a change of mechanics it shows
-            amber, <Tag>from other mechanics</Tag>, and scans are refused until
-            you calibrate again or <Tag>Reset calibration</Tag> (the rig is then
-            drawn from the CAD model alone).
+            A calibration describes the mechanics, encoder zeros and tiles it
+            was solved on. After a change of any of them — or if it was solved
+            by the earlier single-board calibration — it shows amber with the
+            reason, and scans are refused until you calibrate again or{' '}
+            <Tag>Reset calibration</Tag> (the rig is then drawn from the CAD
+            model alone).
           </p>
         </Section>
 
         <Section title="Testing accuracy">
           <p>
             The <Tag>Test accuracy</Tag> button (Machine config) captures one photo
-            at the current pose, detects the board, and compares the
-            optically-measured pose to what the encoders predict via the
+            at the current pose, locates the camera from the tiles, and compares
+            that pose to what the encoders predict via the
             calibration — reporting the delta (Δ rotation° / Δ position mm). A
             small delta means good agreement. (Needs a prior calibration.)
           </p>
@@ -234,7 +243,7 @@ export function HelpView() {
             </Bullet>
             <Bullet>
               <Tag>Config & calibration</Tag>:{' '}
-              <Path>server/data/orbiter_state.json</Path> (board spec, derived
+              <Path>server/data/orbiter_state.json</Path> (tile map, derived
               geometry, intrinsics, etc.).
             </Bullet>
           </Bullets>

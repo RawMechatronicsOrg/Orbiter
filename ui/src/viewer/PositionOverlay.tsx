@@ -1,7 +1,9 @@
 /**
  * Position overlay — navball as a passive pose indicator, a readout tile on
  * the left, and a plain control column on the right: Motors toggle, degree
- * jog (arrow cross around the step field), absolute move.
+ * jog (arrow cross around the step field), absolute move. Under the Motors
+ * toggle sit the flash-LED selector and the laser switch — only on a rig
+ * whose firmware reports those outputs (`model.rig_features`).
  *
  * Jog is in **degrees** (no step-Hz) — arrows add a signed `step` to the
  * live pose and send a one-axis `move`.
@@ -17,7 +19,7 @@ import { useState } from 'react';
 import { useViewerStore } from './modelStore';
 import type { Commands } from './commands';
 import { NavBall } from './NavBall';
-import { cls, elTravel, motorBlock, num, parseNum, travelText } from './ui';
+import { cls, elTravel, motorBlock, num, parseNum, rigFeatures, travelText } from './ui';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 
@@ -78,6 +80,9 @@ export function PositionOverlay({ commands }: { commands: Commands }) {
         ? `el outside ${travelText(travel)}`
         : null);
   const motorsOn = model.motors_on === true;
+  const features = rigFeatures(model);
+  const light = typeof model.light === 'string' ? model.light : null;
+  const laserOn = model.laser === true;
   const targetAz = model.move_target_az as number | null | undefined;
   const targetEl = model.move_target_el as number | null | undefined;
   const hasTarget = targetAz != null && targetEl != null;
@@ -154,6 +159,53 @@ export function PositionOverlay({ commands }: { commands: Commands }) {
         >
           Motors {motorsOn ? 'ON' : 'off'}
         </Button>
+
+        {/* flash LEDs — one lit at a time; the lit one is filled */}
+        {features.lights && (
+          <div className="flex flex-col gap-1">
+            <span className="text-[10px] uppercase tracking-[0.14em] text-inkmute">
+              light
+            </span>
+            <div className="grid grid-cols-2 gap-1">
+              {features.lights.map((mode) => {
+                const lit = mode === light;
+                return (
+                  <Button
+                    key={mode}
+                    size="xs"
+                    variant={lit ? (mode === 'off' ? 'secondary' : 'default') : 'outline'}
+                    aria-pressed={lit}
+                    onClick={() => commands.light(mode)}
+                    title={mode === 'off' ? 'all LEDs off' : `light the ${mode} LED`}
+                    className={lit && mode !== 'off' ? 'bg-amber-500/90 border-amber-300 text-black hover:bg-amber-400' : ''}
+                  >
+                    {mode}
+                  </Button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* line laser — unmistakable when it is on */}
+        {features.laser && (
+          <Button
+            variant={laserOn ? 'destructive' : 'secondary'}
+            aria-pressed={laserOn}
+            onClick={() => commands.laser(!laserOn)}
+            title={laserOn ? 'switch the laser off' : 'switch the line laser on'}
+            className={
+              laserOn
+                ? 'border-red-400 bg-red-600 font-bold tracking-wide text-white hover:bg-red-500'
+                : ''
+            }
+          >
+            {laserOn && (
+              <span className="mr-2 inline-block h-2 w-2 animate-pulse rounded-full bg-white" />
+            )}
+            {laserOn ? 'LASER ON' : 'Laser off'}
+          </Button>
+        )}
 
         {/* jog cross: 4 directions around the step field (degrees) */}
         <div className="grid grid-cols-3 items-center justify-items-center gap-1

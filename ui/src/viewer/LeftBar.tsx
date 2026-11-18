@@ -3,21 +3,25 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useViewerStore } from './modelStore';
 import type { Commands } from './commands';
-import { cls, elTravel, parseNum, travelText } from './ui';
+import {
+  CAPTURE_ACTIONS,
+  actionSupported,
+  cls,
+  elTravel,
+  parseNum,
+  rigFeatures,
+  travelText,
+} from './ui';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 
-/** Action checkboxes — the two camera-only actions: [key, label, tooltip].
- *  `photo_flash` turns the phone LED on for the shot: IP Webcam's torch, or
- *  on the capture node a torch-on step of its locked profile (exposure, ISO
- *  and white balance stay as locked, so the lit frames come out brighter). */
-const ACTIONS: ReadonlyArray<readonly [string, string, string]> = [
-  ['photo', 'plain photo', 'one photo at each point'],
-  ['photo_flash', 'photo + flash',
-   'one photo with the phone LED on — the torch is switched on and settled ' +
-   'before the shot and off after it; exposure stays as locked'],
-];
+// The action checkboxes come from `CAPTURE_ACTIONS` (ui.ts). `photo_flash`
+// turns the phone LED on for the shot: IP Webcam's torch, or on the capture
+// node a torch-on step of its locked profile (exposure, ISO and white balance
+// stay as locked, so the lit frames come out brighter). The rig-lit actions
+// (a photo under each LED, one with the laser line) are offered only when the
+// rig's firmware reports that output.
 
 const FIELD_LABELS: Record<string, string> = {
   el_start_deg: 'el start',
@@ -51,6 +55,17 @@ export function LeftBar({ commands }: { commands: Commands }) {
   );
 
   const captureCount = Array.isArray(model.captures) ? model.captures.length : 0;
+
+  // An action is offered when the rig can carry it out. One that is in the
+  // plan but that this rig cannot light stays listed — flagged, so it can be
+  // unticked — because the server will refuse to start the scan with it.
+  const features = rigFeatures(model);
+  const offered = CAPTURE_ACTIONS.filter(
+    (a) => actionSupported(a, features) || actions.includes(a.key),
+  );
+  const unsupported = offered.filter(
+    (a) => actions.includes(a.key) && !actionSupported(a, features),
+  );
 
   const scanId =
     typeof model.current_scan_id === 'string' ? model.current_scan_id : null;
@@ -221,17 +236,31 @@ export function LeftBar({ commands }: { commands: Commands }) {
           <div className="mt-1 text-[12px] uppercase tracking-[0.12em] text-inkdim">
             Actions per point
           </div>
-          {ACTIONS.map(([key, label, title]) => (
-            <label key={key} className="flex items-center gap-2 text-[13px]" title={title}>
-              <input
-                type="checkbox"
-                className={cls.check}
-                checked={actions.includes(key)}
-                onChange={(e) => toggleAction(key, e.target.checked)}
-              />
-              {label}
-            </label>
-          ))}
+          {offered.map((a) => {
+            const ok = actionSupported(a, features);
+            return (
+              <label
+                key={a.key}
+                className={'flex items-center gap-2 text-[13px] ' + (ok ? '' : 'text-amber-300')}
+                title={a.title}
+              >
+                <input
+                  type="checkbox"
+                  className={cls.check}
+                  checked={actions.includes(a.key)}
+                  onChange={(e) => toggleAction(a.key, e.target.checked)}
+                />
+                {a.label}
+              </label>
+            );
+          })}
+          {unsupported.length > 0 && (
+            <div className="text-[11px] text-amber-300">
+              the rig does not report{' '}
+              {unsupported.map((a) => a.lighting ?? a.label).join(', ')} — untick{' '}
+              {unsupported.length > 1 ? 'them' : 'it'}, or the scan is refused
+            </div>
+          )}
         </CardContent>
 
         {scanRunning ? (

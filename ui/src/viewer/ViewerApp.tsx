@@ -21,6 +21,7 @@ import { StereoView } from './StereoView';
 import { HelpView } from './HelpView';
 import { LogPanel } from './LogPanel';
 import { CaptureProgressModal } from './CaptureProgressModal';
+import { HeldDialog } from './ControlStatus';
 import { makeCommands } from './commands';
 import { bindClientToStore, useViewerStore } from './modelStore';
 import { useUiStore, type ViewerTab } from './uiStore';
@@ -91,6 +92,7 @@ export function ViewerApp() {
       </TabsContent>
       <LogPanel />
       <CaptureProgressModal />
+      <HeldDialog commands={commands} />
     </Tabs>
   );
 }

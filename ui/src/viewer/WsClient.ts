@@ -13,6 +13,23 @@ import type { Envelope, SceneNode, SceneUpdate } from './protocol';
 /** Connection lifecycle as surfaced to the UI. */
 export type ConnState = 'connecting' | 'online' | 'offline';
 
+/** Who holds the rig's control lease, as a refused command reports it. */
+export interface Holder {
+  owner: string;
+  label: string;
+  expires_in_s: number;
+}
+
+/** A `command_result` frame. `held` is set when the command was refused
+ *  because another client holds the rig's control lease. */
+export interface CommandResult {
+  name: string;
+  ok: boolean;
+  result?: Record<string, unknown>;
+  error?: string;
+  held?: Holder;
+}
+
 export interface WsHandlers {
   onConnState?: (state: ConnState) => void;
   onSceneSnapshot?: (nodes: SceneNode[]) => void;
@@ -21,12 +38,7 @@ export interface WsHandlers {
   onModelPatch?: (patch: Record<string, unknown>) => void;
   onLog?: (entry: Record<string, unknown>) => void;
   onTask?: (task: Record<string, unknown>) => void;
-  onCommandResult?: (payload: {
-    name: string;
-    ok: boolean;
-    result?: Record<string, unknown>;
-    error?: string;
-  }) => void;
+  onCommandResult?: (payload: CommandResult) => void;
 }
 
 /** Heartbeat ping cadence. */
@@ -211,14 +223,7 @@ export class WsClient {
         this.handlers.onTask?.(msg.data as Record<string, unknown>);
         break;
       case 'command_result':
-        this.handlers.onCommandResult?.(
-          msg.data as {
-            name: string;
-            ok: boolean;
-            result?: Record<string, unknown>;
-            error?: string;
-          },
-        );
+        this.handlers.onCommandResult?.(msg.data as CommandResult);
         break;
       case 'pong': // traffic already refreshed lastRxAt in onmessage
       case 'error':

@@ -4,9 +4,10 @@ import { useViewerStore } from './modelStore';
 import type { ConnState } from './WsClient';
 import type { Commands } from './commands';
 import type { ViewerTab } from './uiStore';
-import { cls, num } from './ui';
+import { actionLighting, cls, num } from './ui';
 import { TabsList, TabsTrigger } from '../components/ui/tabs';
 import { Button } from '../components/ui/button';
+import { ControlStatus } from './ControlStatus';
 
 /** Re-export for existing importers — the type now lives in the uiStore. */
 export type { ViewerTab } from './uiStore';
@@ -106,9 +107,15 @@ export function TopBar({ commands }: { commands: Commands }) {
         Reboot FW
       </Button>
       <span className="text-inkmute">{String(model.motion_state ?? '—')}</span>
+      <ControlStatus commands={commands} />
       {model.scan_running === true && (
         <span className="text-violet-400">
           scan {num(model, 'scan_progress')}/{num(model, 'scan_total')}
+          {actionLighting(model.scan_action) && (
+            <span className="ml-1.5 text-amber-300">
+              · {actionLighting(model.scan_action)}
+            </span>
+          )}
         </span>
       )}
     </div>

@@ -7,7 +7,7 @@
  */
 
 import { create } from 'zustand';
-import type { ConnState } from './WsClient';
+import type { CommandResult, ConnState, Holder } from './WsClient';
 
 export interface LogEntry {
   level?: string;
@@ -36,7 +36,15 @@ interface ViewerState {
   sceneNodes: SceneNodeInfo[];
   /** Node ids hidden by the Scene Explorer (client-side visibility). */
   hiddenNodes: string[];
+  /** The last command refused because someone else holds the rig's control
+   *  lease — shown as a dialog that offers a take-over. null once dismissed. */
+  heldNotice: { command: string; holder: Holder } | null;
+  /** True after this page took the rig over: it then renews the lease while
+   *  it stays open (ControlStatus), so the take-over ends with the page. */
+  holdingControl: boolean;
 
+  setHeldNotice: (notice: { command: string; holder: Holder } | null) => void;
+  setHoldingControl: (holding: boolean) => void;
   setConnState: (state: ConnState) => void;
   setModel: (model: Record<string, unknown>) => void;
   patchModel: (patch: Record<string, unknown>) => void;
@@ -54,7 +62,11 @@ export const useViewerStore = create<ViewerState>((set) => ({
   log: [],
   sceneNodes: [],
   hiddenNodes: [],
+  heldNotice: null,
+  holdingControl: false,
 
+  setHeldNotice: (heldNotice) => set({ heldNotice }),
+  setHoldingControl: (holdingControl) => set({ holdingControl }),
   setConnState: (connState) =>
     set({ connState, connected: connState === 'online' }),
   setModel: (model) => set({ model }),
@@ -99,12 +111,7 @@ export function bindClientToStore(handlers: {
   onModel?: (m: Record<string, unknown>) => void;
   onModelPatch?: (p: Record<string, unknown>) => void;
   onLog?: (e: Record<string, unknown>) => void;
-  onCommandResult?: (p: {
-    name: string;
-    ok: boolean;
-    result?: Record<string, unknown>;
-    error?: string;
-  }) => void;
+  onCommandResult?: (p: CommandResult) => void;
 }): void {
   const s = useViewerStore.getState();
   handlers.onConnState = s.setConnState;
@@ -120,6 +127,15 @@ export function bindClientToStore(handlers: {
         level: 'E', source: 'cmd', tag: p.name,
         msg: p.error ?? 'command failed',
       });
+      // Refused because another client is driving the rig: say who, and
+      // offer the take-over, instead of leaving it to a line in the log.
+      if (p.held) s.setHeldNotice({ command: p.name, holder: p.held });
+      return;
+    }
+    if (p.name === 'take_control') {
+      s.setHoldingControl(true);
+    } else if (p.name === 'release_control') {
+      s.setHoldingControl(false);
     }
   };
 }

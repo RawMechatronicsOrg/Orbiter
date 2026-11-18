@@ -1,19 +1,20 @@
 /**
  * Machine Config — rig parameters reachable from the UI.
  *
- *  - **Status** — green when the ChArUco hand-eye calibration was solved on
- *    the mechanics this server models (`calib_rig_id === rig_id`), amber when
- *    it comes from other mechanics (with *Reset calibration*), and an amber
- *    "not calibrated" warning when there is none.
+ *  - **Status** — green when the geometry calibration matches the rig it was
+ *    solved on, amber when it does not (other mechanics, moved zeros, other
+ *    tiles, or solved by the retired single-board calibration; with *Reset
+ *    calibration*), and an amber "not calibrated" warning when there is none.
  *  - **Step 1 · Motor calibration** — the firmware measures each axis (steps
  *    per degree, direction, top speed); moves wait for it (MotorCalibration).
  *  - **Step 2 · Zero encoders** — the firmware's encoder zero offsets. The EL
  *    zero gates the calibration sweep (`encoder_zero_initialized`).
- *  - **Step 3 · Board** — the ChArUco params (squares, lengths, ArUco dict),
- *    the only geometry input entered by hand; pushed with *Apply board*.
- *  - **Step 4 · Calibration** — a sweep of poses captures a photo at each,
- *    detects the board, runs `cv2.calibrateHandEye` and applies the derived
- *    geometry. Presets (fast / normal / full) trade time for accuracy.
+ *  - **Step 3 · Tile map** — the ChArUco tiles glued to the platform
+ *    (dictionary, ids, layout, designed sizes, print scale), the only
+ *    geometry input entered by hand (GeometryCalibration).
+ *  - **Step 4 · Calibration** — the server sweeps the rig over the empty
+ *    platform, photographs the tiles and solves machine and camera together;
+ *    progress and the solver's report are shown (GeometryCalibration).
  *  - **Motion speed** — per-axis top step rate (Hz) with the output °/s,
  *    both from the drive facts the server publishes (`model.axes`).
  *  - **Geometry** (arm_radius_mm, camera_offset_mm, camera_tilt_deg,
@@ -31,33 +32,8 @@ import { Input } from '../components/ui/input';
 import { Card, CardContent, CardTitle } from '../components/ui/card';
 import { GeometryStateModal } from './GeometryStateModal';
 import { MotorCalibration } from './MotorCalibration';
+import { CalibrationRun, TileMapCard, useCalibrationRun } from './GeometryCalibration';
 import { CameraConnectionNotes } from './CameraConnection';
-
-type CalPreset = 'fast' | 'normal' | 'full';
-
-/** Calibration accuracy steps — denser sweep = slower but more accurate.
- *  `full` (the production full azimuth ring) is the MOST accurate. */
-const CAL_PRESETS: ReadonlyArray<readonly [CalPreset, string, string]> = [
-  ['fast',   'Fast',   '≈9 poses · quick, least accurate'],
-  ['normal', 'Normal', '≈24 poses · balanced'],
-  ['full',   'Fine',   '≈32 poses · slowest, MOST accurate'],
-];
-
-/** Common OpenCV predefined ArUco dictionaries, by their `cv2.aruco.DICT_*`
- *  integer id. The board defaults to DICT_5X5_100 (id 5). */
-const ARUCO_DICTS: ReadonlyArray<readonly [number, string]> = [
-  [0, 'DICT_4X4_50'],
-  [1, 'DICT_4X4_100'],
-  [2, 'DICT_4X4_250'],
-  [4, 'DICT_5X5_50'],
-  [5, 'DICT_5X5_100'],
-  [8, 'DICT_6X6_50'],
-  [10, 'DICT_6X6_250'],
-];
-
-/** Human-readable name for an ArUco dict id (falls back to the raw id). */
-const dictName = (id: number): string =>
-  ARUCO_DICTS.find(([i]) => i === id)?.[1] ?? `dict ${id}`;
 
 const SubLabel = ({ children }: { children: string }) => (
   <div className="mb-1 mt-3 text-[11px] uppercase tracking-[0.14em] text-inkdim">
@@ -101,41 +77,13 @@ const ReadOnlyRow = ({ label, value }: { label: string; value: string }) => (
   </div>
 );
 
-/** Labelled numeric field used by the editable ChArUco board block.
- *  Kept as a plain text input (rather than type="number") so an empty /
- *  intermediate value doesn't spam onChange with coerced numbers — the
- *  parent validates with `Number.isFinite` on Apply. */
-const BoardNumberRow = ({
-  label,
-  value,
-  onChange,
-  step,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  step?: string;
-}) => (
-  <label className="flex items-center gap-2">
-    <span className="w-24 shrink-0 text-[13px] text-inkdim">{label}</span>
-    <Input
-      type="number"
-      inputMode="decimal"
-      step={step}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-    />
-  </label>
-);
-
 /** Slider step per axis (Hz). The band itself comes from the server
  *  (`model.axes`, drive.py) — the same numbers it clamps to. */
 const KNOB_STEP = { az: 50, el: 25 } as const;
 
 /** A motion-speed slider with a live Hz + output °/s readout. Smooth while
  *  dragging (local draft), debounced commit to the server, and re-syncs from
- *  the model when the field is "clean" — the same dirty-flag pattern as the
- *  board inputs above. */
+ *  the model when the field is "clean" (not being dragged). */
 function SpeedKnob({
   label,
   hint,
@@ -213,11 +161,6 @@ function SpeedKnob({
   );
 }
 
-// The server flags a running sweep (`model.calibration_running`); the local
-// flag only bridges the moment between the click and that flag arriving, and
-// gives up after this long if the command was refused (the log says why).
-const CALIBRATION_START_TIMEOUT_MS = 5_000;
-
 export function MachineConfig({ commands }: { commands: Commands }) {
   // Reactive bindings to the model so the inputs and the resolved-IP line
   // update as soon as the server pushes a hydration patch — initial render
@@ -255,22 +198,8 @@ export function MachineConfig({ commands }: { commands: Commands }) {
     setAutoEsp(modelAutoEsp);
   }, [modelAutoEsp]);
 
-  const [calibrateClicked, setCalibrateClicked] = useState<boolean>(false);
-  const calRunning = useViewerStore((s) => s.model.calibration_running === true);
-  const calibrating = calibrateClicked || calRunning;
-  // Clear the click bridge once the server reports the run (or its end).
-  const prevCalRunning = useRef(calRunning);
-  useEffect(() => {
-    if (calRunning) setCalibrateClicked(false);
-    if (prevCalRunning.current && !calRunning) {
-      setCalStatus('Done — check the status above, the geometry and the log panel.');
-    }
-    prevCalRunning.current = calRunning;
-  }, [calRunning]);
-  const [calStatus, setCalStatus] = useState<string | null>(null);
-  // "Test accuracy" affordance — flips while we wait for the server to push
-  // its result into model.calib_test_msg (and log to the panel).
-  const [testing, setTesting] = useState<boolean>(false);
+  const run = useCalibrationRun(commands);
+  const calibrating = run.calibrating;
 
   const [geomOpen, setGeomOpen] = useState<boolean>(false);
 
@@ -281,13 +210,6 @@ export function MachineConfig({ commands }: { commands: Commands }) {
     typeof s.model.calibration_stale_reason === 'string'
       ? s.model.calibration_stale_reason
       : '',
-  );
-  // Result of "Test accuracy" — a human string the server writes after it
-  // captures a photo, detects the board, and compares optical vs encoder pose.
-  const calTestMsg = useViewerStore((s) =>
-    typeof s.model.calib_test_msg === 'string'
-      ? (s.model.calib_test_msg as string)
-      : null,
   );
   const armRadius  = useViewerStore((s) => num(s.model, 'arm_radius_mm', 0));
   const camOffset  = useViewerStore((s) => num(s.model, 'camera_offset_mm', 80));
@@ -318,48 +240,6 @@ export function MachineConfig({ commands }: { commands: Commands }) {
   const calibrateBlocked = calibrating || !zeroReady;
   const calibrateTitle = zeroReady ? undefined : 'Zero the EL encoder first (Step 2)';
 
-  const boardSx    = useViewerStore((s) => num(s.model, 'charuco_squares_x', 8));
-  const boardSy    = useViewerStore((s) => num(s.model, 'charuco_squares_y', 8));
-  const boardSq    = useViewerStore((s) => num(s.model, 'charuco_square_length_mm', 36));
-  const boardMk    = useViewerStore((s) => num(s.model, 'charuco_marker_length_mm', 26.64));
-  // aruco_dict_id may be absent on older persisted state — default to 5
-  // (DICT_5X5_100), matching the server's default board.
-  const boardDict  = useViewerStore((s) => num(s.model, 'aruco_dict_id', 5));
-
-  // Editable board drafts. Seeded from the model and re-synced whenever the
-  // server pushes a change AND the field is still "clean" (same dirty-flag
-  // pattern as the endpoint inputs above). After Apply the field re-syncs.
-  const [bSx, setBSx] = useState<string>(String(boardSx));
-  const [bSy, setBSy] = useState<string>(String(boardSy));
-  const [bSq, setBSq] = useState<string>(String(boardSq));
-  const [bMk, setBMk] = useState<string>(String(boardMk));
-  const [bDict, setBDict] = useState<number>(boardDict);
-  const [boardDirty, setBoardDirty] = useState<boolean>(false);
-  useEffect(() => {
-    if (boardDirty) return;
-    setBSx(String(boardSx));
-    setBSy(String(boardSy));
-    setBSq(String(boardSq));
-    setBMk(String(boardMk));
-    setBDict(boardDict);
-  }, [boardSx, boardSy, boardSq, boardMk, boardDict, boardDirty]);
-
-  const applyBoard = () => {
-    // Only send finite numbers; an empty / mistyped field is dropped so it
-    // keeps its current server value rather than clobbering it with NaN.
-    const params: Record<string, number> = { aruco_dict_id: bDict };
-    const add = (k: string, raw: string) => {
-      const v = Number(raw);
-      if (raw.trim() !== '' && Number.isFinite(v)) params[k] = v;
-    };
-    add('charuco_squares_x', bSx);
-    add('charuco_squares_y', bSy);
-    add('charuco_square_length_mm', bSq);
-    add('charuco_marker_length_mm', bMk);
-    commands.setBoardParams(params);
-    setBoardDirty(false);
-  };
-
   const resetCalibration = () => {
     if (
       window.confirm(
@@ -372,34 +252,6 @@ export function MachineConfig({ commands }: { commands: Commands }) {
     }
   };
 
-  // Chosen accuracy step — defaults to the most accurate (full).
-  const [calPreset, setCalPreset] = useState<CalPreset>('full');
-
-  const runCalibration = (preset: CalPreset) => {
-    setCalibrateClicked(true);
-    setCalStatus(
-      `Sweeping poses (${preset}) and solving — this takes ~30–60 s. Keep the ` +
-        'ChArUco board visible to the camera.',
-    );
-    commands.calibrateGeometry(preset);
-    // A refused command never sets the server flag; release the buttons.
-    setTimeout(() => setCalibrateClicked(false), CALIBRATION_START_TIMEOUT_MS);
-  };
-
-  // Capture at the current pose and compare optical pose vs encoder angles.
-  // The server reports the delta via model.calib_test_msg + the log panel;
-  // we just toggle the "testing…" affordance, which clears when a fresh
-  // message arrives (effect below) or after a safety timeout.
-  const runTestAccuracy = () => {
-    setTesting(true);
-    commands.raw('test_calibration_accuracy');
-  };
-  useEffect(() => {
-    if (!testing) return;
-    // A new result (calib_test_msg changed) means the test finished.
-    setTesting(false);
-  }, [calTestMsg]); // eslint-disable-line react-hooks/exhaustive-deps
-
   return (
     <Card>
       <CardTitle className="mb-2">Machine config</CardTitle>
@@ -407,8 +259,8 @@ export function MachineConfig({ commands }: { commands: Commands }) {
       {/* ── Status — the first thing you see ── */}
       {calState === 'current' ? (
         <div className="mb-3 rounded-md border border-emerald-500/50 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-300">
-          ✓ Calibrated — camera poses are solved. Re-run Step 4 if you change
-          the board or rig.
+          ✓ Calibrated on the tile map — camera poses are solved. Re-run
+          Step 4 if you change the tiles or the rig.
         </div>
       ) : calState === 'stale' ? (
         <div className="mb-3 rounded-md border-2 border-amber-500 bg-amber-500/10 px-3 py-2.5">
@@ -437,17 +289,17 @@ export function MachineConfig({ commands }: { commands: Commands }) {
             ⚠ Not calibrated
           </div>
           <div className="mt-1 text-[12px] text-amber-100/90">
-            The rig can't compute accurate camera poses yet. Set the board
-            (Step 3), then pick an accuracy and Calibrate (Step 4):
+            The rig can't compute accurate camera poses yet. Check the tiles
+            (Step 3), clear the platform, then calibrate (Step 4):
           </div>
           <div className="mt-2">
             <Button
               size="sm"
               disabled={calibrateBlocked}
               title={calibrateTitle}
-              onClick={() => runCalibration(calPreset)}
+              onClick={run.start}
             >
-              {calibrating ? 'Calibrating…' : `Calibrate now (${calPreset})`}
+              {calibrating ? 'Calibrating…' : `Calibrate now (${run.preset})`}
             </Button>
             {!zeroReady && (
               <div className="mt-1 text-[11px] text-amber-100/80">
@@ -455,9 +307,6 @@ export function MachineConfig({ commands }: { commands: Commands }) {
               </div>
             )}
           </div>
-          {calStatus && (
-            <div className="mt-2 text-[11px] text-amber-100/80">{calStatus}</div>
-          )}
         </div>
       )}
 
@@ -530,116 +379,17 @@ export function MachineConfig({ commands }: { commands: Commands }) {
         </CardContent>
       </Card>
 
-      {/* ── Step 3 · ChArUco board (the ONLY manual input) ── */}
-      <Card className="my-3 border-cardline/80 bg-black/20">
-        <CardTitle className="mb-2">Step 3 · ChArUco board</CardTitle>
-        <CardContent>
-          {/* Currently ACTIVE board — straight from the model (what the solver
-              actually uses), distinct from the editable drafts below. */}
-          <div className="mb-2 rounded-md border border-accent/40 bg-accent/5 px-2.5 py-1.5 text-[12px]">
-            <span className="text-inkmute">active board: </span>
-            <span className="font-mono text-zinc-100">
-              {boardSx}×{boardSy} · {dictName(boardDict)} · {boardSq}mm sq / {boardMk}mm marker
-            </span>
-          </div>
-          <BoardNumberRow
-            label="squares X"
-            value={bSx}
-            onChange={(v) => { setBSx(v); setBoardDirty(true); }}
-          />
-          <BoardNumberRow
-            label="squares Y"
-            value={bSy}
-            onChange={(v) => { setBSy(v); setBoardDirty(true); }}
-          />
-          <BoardNumberRow
-            label="square (mm)"
-            value={bSq}
-            step="0.1"
-            onChange={(v) => { setBSq(v); setBoardDirty(true); }}
-          />
-          <BoardNumberRow
-            label="marker (mm)"
-            value={bMk}
-            step="0.1"
-            onChange={(v) => { setBMk(v); setBoardDirty(true); }}
-          />
-          <label className="flex items-center gap-2">
-            <span className="w-24 shrink-0 text-[13px] text-inkdim">ArUco dict</span>
-            <select
-              value={bDict}
-              onChange={(e) => { setBDict(Number(e.target.value)); setBoardDirty(true); }}
-              className="w-full rounded-md border border-fieldline bg-field px-2.5 py-1 font-mono text-[13px] text-zinc-100 focus:border-accent/40 focus:outline-1 focus:outline-accent"
-            >
-              {ARUCO_DICTS.map(([id, name]) => (
-                <option key={id} value={id}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <Button onClick={applyBoard} disabled={!boardDirty}>
-            Apply board
-          </Button>
-          <div className="mt-1 text-[11px] text-inkmute">
-            Edit a field and press Apply to change the active board. Changing
-            the board requires a fresh calibration.
-          </div>
-        </CardContent>
-      </Card>
+      {/* ── Step 3 · the tiles (the ONLY manual geometry input) ── */}
+      <TileMapCard commands={commands} locked={calibrating} />
 
-      {/* ── Step 4 · calibration ── */}
+      {/* ── Step 4 · calibration on the tile map ── */}
       <SubLabel>Step 4 · Calibration</SubLabel>
-      <CardContent>
-        {/* Accuracy step — denser sweep = slower but more accurate. */}
-        <div className="text-[11px] uppercase tracking-[0.1em] text-inkdim">
-          accuracy
-        </div>
-        <div className="flex gap-1">
-          {CAL_PRESETS.map(([p, label, hint]) => (
-            <button
-              key={p}
-              type="button"
-              disabled={calibrating}
-              onClick={() => setCalPreset(p)}
-              title={hint}
-              className={`flex-1 rounded-md border px-2 py-1 text-[12px] transition disabled:opacity-50 ${
-                calPreset === p
-                  ? 'border-accent bg-accent/15 text-zinc-100'
-                  : 'border-fieldline bg-field text-inkdim hover:text-zinc-200'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <div className="text-[11px] text-inkmute">
-          {CAL_PRESETS.find(([p]) => p === calPreset)?.[2]}
-        </div>
-        <Button
-          disabled={calibrateBlocked}
-          title={calibrateTitle}
-          onClick={() => runCalibration(calPreset)}
-        >
-          {calibrating ? 'Calibrating…' : 'Calibrate from board'}
-        </Button>
-        {calStatus && (
-          <div className="mt-2 text-[11px] text-inkmute">{calStatus}</div>
-        )}
-        {/* Test the active calibration: capture at the current pose, detect the
-            board, and report the optical-vs-encoder delta. Result lands in
-            model.calib_test_msg (below) and the log panel. */}
-        <Button
-          variant="secondary"
-          disabled={calibrating || testing}
-          onClick={runTestAccuracy}
-        >
-          {testing ? 'Testing…' : 'Test accuracy'}
-        </Button>
-        {calTestMsg && (
-          <div className="mt-1 font-mono text-[12px] text-inkdim">{calTestMsg}</div>
-        )}
-      </CardContent>
+      <CalibrationRun
+        commands={commands}
+        run={run}
+        blocked={calibrateBlocked}
+        blockedTitle={calibrateTitle}
+      />
 
       {/* ── motion speed — the per-axis closed-loop top step rate knobs ── */}
       <Collapsible title="Motion speed" defaultOpen>
@@ -684,7 +434,7 @@ export function MachineConfig({ commands }: { commands: Commands }) {
           <ReadOnlyRow label="camera tilt"   value={`${camTilt.toFixed(2)}°`} />
           <ReadOnlyRow label="camera pan"    value={`${camPan.toFixed(2)}°`} />
           <div className="mt-2 text-[11px] text-inkmute">
-            Solved by the ChArUco hand-eye calibration (Step 4); until then
+            Solved by the tile-map calibration (Step 4); until then
             the rig is drawn from the CAD model. Overrides: Advanced →
             Geometry state.
           </div>

@@ -15,6 +15,7 @@ import { API_BASE } from './api';
 import { formatTime } from '../lib/format';
 import { downloadFile } from '../lib/download';
 import type { Commands } from './commands';
+import { lightingText } from './ui';
 
 /** Subset of a `model.captures` entry the modal renders. Mirrors the server
  *  `Capture` shape (pose metadata + image URLs). All optional but `index` so
@@ -30,6 +31,9 @@ export interface CaptureView {
   camera_preset?: string;
   stored_width?: number;
   stored_height?: number;
+  /** What the rig lit the scene with (older captures do not say). */
+  light?: string | null;
+  laser?: boolean | null;
 }
 
 /** Full-size photo preview for a scene-picked capture.
@@ -80,6 +84,7 @@ export function CaptureModal({
       `${(capture.az_deg ?? 0).toFixed(1)}° / ${(capture.el_deg ?? 0).toFixed(1)}°`,
     ],
     ['timestamp', formatTime(capture.timestamp)],
+    ['lighting', lightingText(capture)],
     ['camera', String(capture.camera_preset ?? '—')],
     [
       'stored size',

@@ -190,7 +190,8 @@ export function GeometryStateModal({
               )}
             />
             <ReadRow label="calib_extrinsic" value={fmtSolved(model.calib_extrinsic)} />
-            <ReadRow label="calib_board_world" value={fmtSolved(model.calib_board_world)} />
+            <ReadRow label="calib_map_world" value={fmtSolved(model.calib_map_world)} />
+            <ReadRow label="calib_landmarks" value={fmtSolved(model.calib_landmarks)} />
             <ReadRow label="rocker_correction" value={fmtSolved(model.rocker_correction)} />
             <ReadRow label="el_encoder_scale" value={fmtSolved(model.el_encoder_scale)} />
             <ReadRow

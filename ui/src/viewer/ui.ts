@@ -6,6 +6,126 @@ export const num = (m: Record<string, unknown>, k: string, d = 0): number => {
   return typeof v === 'number' ? v : d;
 };
 
+/** What the rig can do (`model.rig_features`, from the firmware's capability
+ *  list): the light modes it accepts (null = no lights), whether it has a
+ *  laser output, a universal `POST /stop`, a control lease. A control is
+ *  shown only when its entry says the rig has it. */
+export interface RigFeatures {
+  lights: string[] | null;
+  laser: boolean;
+  stop: boolean;
+  control_lease: boolean;
+}
+
+export function rigFeatures(m: Record<string, unknown>): RigFeatures {
+  const f = (m.rig_features ?? {}) as Partial<RigFeatures>;
+  return {
+    lights: Array.isArray(f.lights) && f.lights.length > 0 ? f.lights : null,
+    laser: f.laser === true,
+    stop: f.stop === true,
+    control_lease: f.control_lease === true,
+  };
+}
+
+/** The scan loop's capture actions (`models.CaptureAction` on the server):
+ *  key, label in the plan editor, tooltip, and what the rig must have for it
+ *  — a light mode of `rig_features.lights`, `laser`, or nothing. */
+export interface CaptureActionDef {
+  key: string;
+  label: string;
+  title: string;
+  needs: { light: string } | { laser: true } | null;
+  /** What lights the photo, for "now shooting under …" (null = as it is). */
+  lighting: string | null;
+}
+
+export const CAPTURE_ACTIONS: ReadonlyArray<CaptureActionDef> = [
+  {
+    key: 'photo', label: 'plain photo', needs: null, lighting: null,
+    title:
+      'one photo at each point; the rig lights are left as they are — in a ' +
+      'plan that also has lit actions the scan starts by switching the rig ' +
+      'lights and laser off, so this is then a photo without the rig lights',
+  },
+  {
+    key: 'photo_flash', label: 'photo + flash', needs: null, lighting: 'phone flash',
+    title:
+      'one photo with the phone LED on — the torch is switched on and settled ' +
+      'before the shot and off after it; exposure stays as locked',
+  },
+  {
+    key: 'photo_cross', label: 'photo · cross light', needs: { light: 'cross' },
+    lighting: 'cross-polarised light',
+    title:
+      'one photo under the rig LED cross-polarised to the camera filter (no ' +
+      'specular glare); the LED is switched on for the shot and off after it',
+  },
+  {
+    key: 'photo_parallel', label: 'photo · parallel light', needs: { light: 'parallel' },
+    lighting: 'parallel-polarised light',
+    title:
+      'one photo under the rig LED polarised parallel to the camera filter; ' +
+      'the LED is switched on for the shot and off after it',
+  },
+  {
+    key: 'photo_neutral', label: 'photo · neutral light', needs: { light: 'neutral' },
+    lighting: 'neutral light',
+    title:
+      'one photo under the rig LED without a polariser; the LED is switched ' +
+      'on for the shot and off after it',
+  },
+  {
+    key: 'photo_laser', label: 'photo · laser line', needs: { laser: true },
+    lighting: 'laser line',
+    title:
+      'one photo with the line laser on and the rig lights off; the laser is ' +
+      'switched off again after the shot',
+  },
+];
+
+/** Whether the rig can carry out a capture action (the server refuses a
+ *  scan whose plan it cannot light, before anything moves). */
+export function actionSupported(a: CaptureActionDef, f: RigFeatures): boolean {
+  if (a.needs == null) return true;
+  if ('laser' in a.needs) return f.laser;
+  return f.lights != null && f.lights.includes(a.needs.light);
+}
+
+/** What lights the photo of the action under way (`model.scan_action`), or
+ *  null when none is, or it is a plain photo. */
+export function actionLighting(action: unknown): string | null {
+  return CAPTURE_ACTIONS.find((a) => a.key === action)?.lighting ?? null;
+}
+
+/** What a stored capture says lit it (`light`, `laser`): `cross light`,
+ *  `laser line`, `rig lights off`, or `—` when it does not say (an older
+ *  capture, or a rig without lights). */
+export function lightingText(c: { light?: string | null; laser?: boolean | null }): string {
+  if (c.laser === true) return 'laser line';
+  if (c.light == null) return '—';
+  return c.light === 'off' ? 'rig lights off' : `${c.light} light`;
+}
+
+/** Who holds the rig's control lease (`model.control`): null when nobody
+ *  does or the firmware has no lease. `mine` = this server holds it. */
+export interface ControlHolder {
+  owner: string;
+  label: string;
+  expires_in_s: number;
+  mine: boolean;
+}
+
+export function controlHolder(m: Record<string, unknown>): ControlHolder | null {
+  const c = m.control as Partial<ControlHolder> | null | undefined;
+  if (!c || typeof c.owner !== 'string' || c.owner === '') return null;
+  return {
+    owner: c.owner,
+    label: typeof c.label === 'string' && c.label !== '' ? c.label : c.owner,
+    expires_in_s: typeof c.expires_in_s === 'number' ? c.expires_in_s : 0,
+    mine: c.mine === true,
+  };
+}
+
 /** Per-axis drive facts the server publishes as `model.axes` (drive.py):
  *  steps per degree for °/s readouts (measured by the firmware's motor
  *  calibration when the axis has one), the speed-knob band (Hz), and for EL

@@ -70,6 +70,56 @@ export const postJson = <T>(path: string, body: unknown = {}): Promise<T> =>
 export const patchJson = <T>(path: string, body: unknown = {}): Promise<T> =>
   sendJson<T>('PATCH', path, body);
 
+// ── host API (phone sessions) ────────────────────────────────────────────────
+//
+// `/host/...` can sit behind a bearer token (ORBITER_HOST_TOKEN on the
+// server). It is off by default; when it is on, the operator types it once
+// into the Phone sessions view and it is kept in this browser.
+
+const HOST_TOKEN_KEY = 'orbiter.hostToken';
+
+export function hostToken(): string {
+  try {
+    return window.localStorage.getItem(HOST_TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setHostToken(token: string): void {
+  try {
+    if (token) window.localStorage.setItem(HOST_TOKEN_KEY, token);
+    else window.localStorage.removeItem(HOST_TOKEN_KEY);
+  } catch {
+    /* storage unavailable: the token lives until the page reloads */
+  }
+}
+
+/** The host API refused the request for want of the (right) token. */
+export class HostAuthError extends Error {}
+
+async function hostFetch(path: string): Promise<Response> {
+  const token = hostToken();
+  const r = await fetch(API_BASE + path, {
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+  });
+  if (r.status === 401) throw new HostAuthError(`${path}: token required`);
+  if (!r.ok) {
+    let detail = '';
+    try { detail = ` — ${(await r.json()).detail ?? ''}`; } catch { /* ignore */ }
+    throw new Error(`${path}: HTTP ${r.status}${detail}`);
+  }
+  return r;
+}
+
+export async function hostJson<T>(path: string): Promise<T> {
+  return (await (await hostFetch(path)).json()) as T;
+}
+
+export async function hostBlob(path: string): Promise<Blob> {
+  return (await hostFetch(path)).blob();
+}
+
 export async function del(path: string): Promise<void> {
   const r = await fetch(API_BASE + path, { method: 'DELETE' });
   if (!r.ok) throw new Error(`DELETE ${path}: HTTP ${r.status}`);

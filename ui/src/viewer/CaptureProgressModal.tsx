@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { useViewerStore } from './modelStore';
 import { API_BASE } from './api';
+import { actionLighting } from './ui';
 import { Button } from '../components/ui/button';
 
 /** The live photo of the current capture (`off` = no flash). */
@@ -119,6 +120,9 @@ function PreviewThumb({
 export function CaptureProgressModal() {
   const livePreview = useViewerStore((s) => s.model.live_preview) as LivePreview | null | undefined;
   const scanRunning = useViewerStore((s) => s.model.scan_running === true);
+  // What lights the photo being taken right now (a rig LED, the laser line,
+  // the phone flash); null between photos and for a plain photo.
+  const lighting = useViewerStore((s) => actionLighting(s.model.scan_action));
 
   const live = livePreview ?? {};
 
@@ -283,6 +287,11 @@ export function CaptureProgressModal() {
               </div>
             )}
             <p className="mb-2 text-[11px] text-inkmute">{subtitle}</p>
+            {isRunning && lighting && (
+              <p className="mb-2 text-[11px] text-amber-300">
+                now shooting under: {lighting}
+              </p>
+            )}
             <div className="grid grid-cols-2 gap-2">
               {PREVIEW_LABELS.map(({ key, label }) => {
                 const src = imageUrl(displayImages[key], frameRev);
