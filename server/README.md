@@ -105,6 +105,9 @@ docker run --rm -p 8000:8000 \
     <scan_id>/
       manifest.json           # the scan document
       sfm_priors.json         # written by POST /sfm_priors
+      sweep/                  # a scan with sweeps (motion_plan.discrete.sweep): the
+                              # capture node's video chunks, sidecars, rig log and
+                              # run.json, fetched and checked (docs/SWEEP.md)
   captures/
     <capture_id>/
       original.jpg

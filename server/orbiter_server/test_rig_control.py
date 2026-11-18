@@ -796,7 +796,7 @@ def scan(monkeypatch: pytest.MonkeyPatch, rig: FakeRig) -> dict[str, Any]:
     async def set_torch(_on: bool) -> None:
         return None
 
-    async def sweep(_scan_id: str, _plan: Any) -> None:
+    async def sweep(_scan_id: str, _plan: Any, film: Any = None) -> None:
         await seen["sweep"]()
 
     monkeypatch.setattr(camera_io, "require_ready", ready)

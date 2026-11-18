@@ -17,21 +17,34 @@ returns and runs `_store` in the background (`_StoreQueue`). With a
 CameraStreamer capture node `_take` returns once the frame is exposed and
 `_store` pulls the JPEG off the phone, so the transfer overlaps the next move;
 with IP Webcam `_take` already includes the transfer.
+
+A plan with `sweep` is a scan with sweeps (docs/SWEEP.md, "Scan with
+sweeps"): the stops are as above, and every move from one stop to the next is
+a laser sweep the capture node films (`_Film`); the node's files come into
+the scan's `sweep/` folder while the scan runs (`_SweepFiles`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
+import hashlib
 import logging
+import os
+import secrets
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlparse
 
 import storage
 from camera_adapter import get_preset
 from config import settings
+from drive import AXES
 from geom.pose import GeomParams, camera_pose_at
 from geom.rig import MountTransform
 from geom.scan_path import plan_scan_path
@@ -54,11 +67,13 @@ from models import (
     ScanParams,
     ScanPathPoint,
     ScanSummary,
+    SweepPlan,
     Vec3,
 )
 import camera_io
 from orbiter_model import model
 from scene_graph import effective_arm_radius
+from session_store import _SWEEP_FILE as SWEEP_FILE
 
 log = logging.getLogger("orbiter.scan")
 
@@ -430,6 +445,9 @@ def _build_manifest() -> Manifest:
     }
     if model.scan_notes_edited:
         update["notes"] = model.scan_notes
+    record = _sweep_record
+    if record is not None and record[0] == model.current_scan_id:
+        update["sweep"] = record[1]
     return base.model_copy(update=update)
 
 
@@ -682,14 +700,20 @@ async def _rig_outputs_off(*, light: bool, laser: bool) -> None:
                                  f"it may still be ON: {exc}")
 
 
-def _check_rig_can(actions: list[str]) -> None:
+def _check_rig_can(actions: list[str], sweep: SweepPlan | None = None) -> None:
     """Refuse a plan the rig cannot light, before anything moves: a firmware
     without the lights or the laser would otherwise fail the first pose, and
-    every pose after it."""
+    every pose after it. A plan with sweeps needs the laser, and the light it
+    films them under."""
     features = model.rig_features
     have = list(features.get("lights") or [])
-    missing = sorted({ACTION_LIGHT[a] for a in actions if a in ACTION_LIGHT} - set(have))
-    wants_laser = ACTION_LASER in actions and not features.get("laser")
+    wanted = {ACTION_LIGHT[a] for a in actions if a in ACTION_LIGHT}
+    if sweep is not None and sweep.light != "off":
+        wanted.add(sweep.light)
+    missing = sorted(wanted - set(have))
+    laser_use = ("takes laser photos" if ACTION_LASER in actions
+                 else "films laser sweeps" if sweep is not None else None)
+    wants_laser = laser_use is not None and not features.get("laser")
     if (missing or wants_laser) and not model.esp_online:
         raise RuntimeError(
             "the plan takes photos under the rig's lights or laser, and the rig is "
@@ -699,10 +723,27 @@ def _check_rig_can(actions: list[str]) -> None:
             f"the plan takes photos under the {' and '.join(missing)} light, but the "
             f"rig reports {'only ' + ', '.join(have) if have else 'no lights'} — "
             "remove those actions from the plan, or update the rig's firmware")
-    if ACTION_LASER in actions and not features.get("laser"):
+    if wants_laser:
         raise RuntimeError(
-            "the plan takes laser photos, but the rig reports no laser output — "
-            "remove that action from the plan, or update the rig's firmware")
+            f"the plan {laser_use}, but the rig reports no laser output — "
+            "remove that from the plan, or update the rig's firmware")
+
+
+async def _check_node_records() -> None:
+    """Refuse a plan with sweeps before anything moves when the camera cannot
+    film them: only a capture node that lists `record` in its capabilities
+    does."""
+    if not await camera_io.is_capture_node():
+        raise RuntimeError(
+            "the plan films laser sweeps, and only a capture node films them — the "
+            "camera on camera_url is not one; switch the sweeps off")
+    if await camera_io.record_capabilities() is None:
+        why = await camera_io.record_refusal()
+        raise RuntimeError(
+            "the plan films laser sweeps, but the capture node does not record"
+            + (f": {why} — switch the sweeps off" if why else
+               " (no `record` in its /capabilities) — update its app, or switch the "
+               "sweeps off"))
 
 
 def _record_failed_point(
@@ -736,22 +777,604 @@ def _ui_log(level: str, msg: str) -> None:
         pass
 
 
-async def _run_discrete(scan_id: str, plan: DiscretePlan) -> None:
+# ── laser sweeps between the stops (docs/SWEEP.md, "Scan with sweeps") ─────
+
+#: How far the pose stream's azimuth lags the table — its ~10 Hz period, the
+#: network, the `/spin/stop` round trip. A sweep stops the spin this long (at
+#: its speed) before the target, unless the plan gives `lead_deg`.
+_SWEEP_LATENCY_S = 0.15
+#: A sweep that has not reached its target after the time it should take ×
+#: factor + margin is stopped and recorded as failed; the scan goes on.
+_SWEEP_TIMEOUT_FACTOR = 2.0
+_SWEEP_TIMEOUT_MARGIN_S = 5.0
+#: The first sweep finds which spin direction turns the azimuth up: the
+#: reading has to move this far one way or the other.
+_DIRECTION_PROBE_DEG = 0.5
+#: How often a sweep reads the azimuth (`model.az`, fed by the pose stream).
+_SWEEP_WATCH_S = 0.02
+#: How often the node is asked for new files while the scan runs — also what
+#: keeps its recording from closing for want of the server (60 s).
+_SWEEP_FETCH_EVERY_S = 3.0
+#: Transfers of one file in one pass (a damaged one is fetched again), and
+#: passes over what is left once the recording is closed.
+_SWEEP_FETCH_ATTEMPTS = 3
+_SWEEP_FINAL_PASSES = 3
+#: Tries of a record stop or close that got no answer, and the pause between
+#: two of them and between two final fetch passes: long enough to ride out a
+#: Wi-Fi drop of a second or two.
+_RECORD_ATTEMPTS = 3
+_RECORD_RETRY_PAUSE_S = 2.0
+
+#: Set by `shutdown`: a run's teardown then does only what must not be left
+#: undone — the rig still and dark, the recording closed, the photographs
+#: stored — and leaves the sweep files not fetched yet on the capture node.
+_shutting_down = False
+
+#: The active scan's sweep record as of its last change: (scan_id, the
+#: manifest's `sweep` block). Replaced whole, never changed in place — the
+#: manifest is written from a worker thread.
+_sweep_record: tuple[str, dict[str, Any]] | None = None
+
+
+class _SweepTimeout(Exception):
+    """A sweep did not reach its target in time."""
+
+
+class _SweepStopped(Exception):
+    """The scan was stopped during a sweep."""
+
+
+def _wrap180(deg: float) -> float:
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+class _Turned:
+    """How far the azimuth has turned since `start`, unwrapped: readings wrap
+    at 360 (338 → 12 is +34), and the pose stream moves far less than half a
+    turn between two of them."""
+
+    def __init__(self, start: float) -> None:
+        self._last = start
+        self.deg = 0.0
+
+    def feed(self, az: float) -> float:
+        self.deg += _wrap180(az - self._last)
+        self._last = az
+        return self.deg
+
+
+def _sweep_step_hz(speed_deg_s: float) -> int:
+    """The AZ step rate that turns the table at `speed_deg_s`, from the steps
+    per degree drive.py publishes (`model.axes`: the motor calibration's, the
+    gear ratio's until there is one)."""
+    axis = (model.axes or {}).get("az") or {}
+    per_deg = float(axis.get("steps_per_deg") or AXES["az"].steps_per_deg_nominal)
+    return max(1, round(speed_deg_s * per_deg))
+
+
+def _rig_address() -> str:
+    """The rig as the capture node is to reach it: the host the proxy talks to."""
+    from esp_proxy import esp
+
+    return urlparse(esp.base_url).netloc or model.esp_ip
+
+
+def _ring_first(path: list[ScanPathPoint], stop: ScanPathPoint) -> ScanPathPoint:
+    """The first stop of `stop`'s ring."""
+    return next(p for p in path if p.el_deg == stop.el_deg)
+
+
+async def _spin_stop_az() -> None:
+    """Stop the AZ spin. Never raises — it runs in `finally` — but tries twice
+    and says so in the UI log when it could not, because the table may still
+    be turning (the lease running out stops it on the rig)."""
+    from esp_proxy import esp
+
+    for attempt in (1, 2):
+        try:
+            await esp.spin_stop("az")
+            return
+        except Exception as exc:  # noqa: BLE001
+            if attempt == 2:
+                _ui_log("E", f"could not stop the AZ spin — the table may still be "
+                             f"TURNING: {exc}")
+
+
+def _file_digest(path: Path) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while piece := f.read(1 << 20):
+            digest.update(piece)
+    return path.stat().st_size, digest.hexdigest()
+
+
+def _commit_file(part: Path, dest: Path) -> None:
+    """Give a fetched file its name durably: its bytes on the disk first, then
+    the rename (and, on POSIX, the directory entry) — only after this may the
+    node's copy go, or a power cut could leave a right-sized file of zeros."""
+    with open(part, "r+b") as f:
+        os.fsync(f.fileno())
+    storage.replace_atomic(part, dest)
+    if os.name == "posix":
+        fd = os.open(dest.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class _SweepFiles:
+    """Brings a recording's files from the capture node into the scan's
+    `sweep/` folder: every few seconds while the scan runs, and again once the
+    recording is closed. A file is kept only when its size and SHA-256 are the
+    ones the node lists (a damaged transfer is fetched again, never stored),
+    gets its name only once complete, and is deleted on the node only once it
+    is stored here — a file the server could not bring stays on the node."""
+
+    def __init__(self, rec_id: str, folder: Path, transfer: asyncio.Lock,
+                 changed: Callable[[], Awaitable[None]]) -> None:
+        self.rec_id = rec_id
+        self.folder = folder
+        self._transfer = transfer
+        self._changed = changed
+        #: name -> {name, size, sha256}, in the order stored.
+        self.stored: dict[str, dict[str, Any]] = {}
+        #: Listed by the node but not stored, as of the last pass.
+        self.left: list[str] = []
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._watch(), name="orbiter.sweep_files")
+
+    async def _watch(self) -> None:
+        quiet = False
+        while not self._stop.is_set():
+            try:
+                await self.fetch()
+                quiet = False
+            except Exception as exc:  # noqa: BLE001 — tried again on the next pass
+                if not quiet:
+                    log.warning("sweep files of %s: %s — trying again", self.rec_id, exc)
+                quiet = True
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), _SWEEP_FETCH_EVERY_S)
+
+    async def halt(self, *, now: bool = False) -> None:
+        """The background passes end: after the file under way, or at once
+        (`now` — that file stays on the node for a later pass)."""
+        self._stop.set()
+        task = self._task
+        if task is None or task.done():
+            return
+        if now:
+            task.cancel()
+        await asyncio.wait({task})
+
+    async def finish(self) -> str | None:
+        """After the close: the background passes end, the rest is fetched,
+        in passes `_RECORD_RETRY_PAUSE_S` apart. Returns why the node could
+        not be asked, None when it was."""
+        await self.halt()
+        error: str | None = None
+        for attempt in range(1, _SWEEP_FINAL_PASSES + 1):
+            if attempt > 1:
+                await asyncio.sleep(_RECORD_RETRY_PAUSE_S)
+            try:
+                await self.fetch()
+                error = None
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)[:300] or type(exc).__name__
+                continue
+            if not self.left:
+                break
+        return error
+
+    async def fetch(self) -> None:
+        """One pass: every file the node lists that is not here yet. Raises
+        when the node cannot be asked what it holds. A background pass ends
+        after the file under way once `halt` is called."""
+        status = await camera_io.record_status(self.rec_id)
+        background = asyncio.current_task() is self._task
+        left: list[str] = []
+        stored = False
+        for entry in status.get("files") or []:
+            if background and self._stop.is_set():
+                break
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not SWEEP_FILE.fullmatch(name):
+                log.warning("recording %s lists %r: not a sweep file, left alone",
+                            self.rec_id, name)
+                continue
+            size, sha = entry.get("size"), entry.get("sha256")
+            have = self.stored.get(name)
+            if have is None:
+                if not await self._bring(name, size, sha):
+                    left.append(name)
+                    continue
+                stored = True
+            elif (have["size"], have["sha256"]) != (size, sha):
+                log.error("recording %s lists %s other than it was stored: the node's "
+                          "copy is left alone", self.rec_id, name)
+                continue
+            # Here: the node may free it (again, when an earlier delete was lost).
+            await camera_io.record_delete(self.rec_id, name)
+        self.left = left
+        if stored:
+            await self._changed()
+
+    async def _bring(self, name: str, size: Any, sha: Any) -> bool:
+        if not isinstance(size, int) or not isinstance(sha, str):
+            log.warning("recording %s lists %s without its size and sha256", self.rec_id, name)
+            return False
+        sha = sha.lower()
+        self.folder.mkdir(parents=True, exist_ok=True)
+        dest = self.folder / name
+        if dest.exists():
+            # Brought by an earlier pass whose delete on the node was lost.
+            if await asyncio.to_thread(_file_digest, dest) == (size, sha):
+                self.stored[name] = {"name": name, "size": size, "sha256": sha}
+                return True
+            log.error("sweep/%s on disk differs from the node's: kept as it is, the "
+                      "node's copy left on the node", name)
+            return False
+        part = self.folder / f".{name}.part"
+        for attempt in range(1, _SWEEP_FETCH_ATTEMPTS + 1):
+            try:
+                async with self._transfer:
+                    got = await camera_io.record_fetch(self.rec_id, name, part)
+            except camera_io.CameraError as exc:
+                why = str(exc)
+            except BaseException:
+                # Cancelled mid-transfer: no partial file is left behind.
+                with contextlib.suppress(OSError):
+                    part.unlink()
+                raise
+            else:
+                if got == (size, sha):
+                    # Durable before the node is told it may free its copy.
+                    await asyncio.to_thread(_commit_file, part, dest)
+                    self.stored[name] = {"name": name, "size": size, "sha256": sha}
+                    return True
+                why = (f"{got[0]} bytes, sha256 {got[1][:12]}… where the node lists "
+                       f"{size} bytes, {sha[:12]}…")
+            with contextlib.suppress(OSError):
+                part.unlink()
+            log.warning("sweep file %s (attempt %d/%d): %s", name, attempt,
+                        _SWEEP_FETCH_ATTEMPTS, why)
+        return False
+
+
+class _Film:
+    """The capture node's recording of one scan's sweeps, and the sweeps.
+
+    Opened before anything moves (`open`, so a node that will not film
+    refuses the scan at no cost); `sweep` turns the table from one stop on to
+    the next with the laser on while the node films; `end` closes the
+    recording and brings the rest of its files. The scan's manifest gets the
+    record (`record`) as it grows."""
+
+    def __init__(self, rec_id: str, plan: SweepPlan) -> None:
+        self.rec_id = rec_id
+        self.plan = plan
+        self.step_hz = _sweep_step_hz(plan.speed_deg_s)
+        self.lead_deg = (plan.lead_deg if plan.lead_deg is not None
+                         else plan.speed_deg_s * _SWEEP_LATENCY_S)
+        self.camera: dict[str, Any] | None = None
+        self.rig: dict[str, Any] | None = None
+        #: The spin direction that turns the azimuth up: found by the first
+        #: sweep, kept for the scan.
+        self.direction: str | None = None
+        self.segments: list[dict[str, Any]] = []
+        self.closed: dict[str, Any] | None = None
+        #: True from a `/record/start` until its `/record/stop` went through —
+        #: no still is asked for meanwhile (the node would refuse it).
+        self.filming = False
+        self._spinning = False
+        self.scan_id: str | None = None
+        self.files: _SweepFiles | None = None
+        #: Why the node could not be asked for the last files, if it could not.
+        self.fetch_error: str | None = None
+        self._ended = False
+        #: The final fetch passes have run: `files.left` is what stays on the node.
+        self._fetched = False
+
+    @classmethod
+    async def open(cls, plan: SweepPlan) -> "_Film":
+        """Open a recording for the scan about to start. Raises RuntimeError
+        with the node's reason when it will not film."""
+        film = cls(f"scan-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}", plan)
+        body: dict[str, Any] = {"chunk_s": plan.chunk_s, "fps": plan.fps,
+                                "bitrate": plan.bitrate, "bitrate_mode": plan.bitrate_mode}
+        if plan.exposure_ns is not None:
+            body["exposure_ns"] = plan.exposure_ns
+        if plan.iso is not None:
+            body["iso"] = plan.iso
+        try:
+            answer = await camera_io.record_open(film.rec_id, _rig_address(), body)
+        except camera_io.RecordError as exc:
+            if exc.status is None:
+                # The answer was lost, not refused: a recording left open on the
+                # node would refuse the next scan's.
+                await film.abandon()
+            raise RuntimeError(f"the capture node will not film the sweeps: {exc}") from exc
+        film.camera = answer.get("camera")
+        film.rig = answer.get("rig")
+        log.info("recording %s open on the capture node (rig %s, %d step Hz, lead %.2f°)",
+                 film.rec_id, _rig_address(), film.step_hz, film.lead_deg)
+        return film
+
+    async def abandon(self) -> None:
+        """Close the recording of a scan that did not start. Never raises."""
+        with contextlib.suppress(Exception):
+            await camera_io.record_close(self.rec_id)
+
+    def begin(self, scan_id: str, transfer: asyncio.Lock) -> None:
+        """The scan runs: its manifest gets the record, its `sweep/` the files."""
+        self.scan_id = scan_id
+        self.files = _SweepFiles(self.rec_id, settings.scans_dir / scan_id / "sweep",
+                                 transfer, self._files_stored)
+        self.files.start()
+        self._publish()
+
+    def record(self) -> dict[str, Any]:
+        """The manifest's `sweep` block."""
+        return {
+            "rec_id": self.rec_id,
+            "plan": self.plan.model_dump(mode="json"),
+            "step_hz": self.step_hz,
+            "lead_deg": round(self.lead_deg, 3),
+            "camera": self.camera,
+            "rig": self.rig,
+            "direction": self.direction,
+            "segments": [dict(s) for s in self.segments],
+            "files": [dict(f) for f in (self.files.stored.values() if self.files else ())],
+            "closed": self.closed,
+            "left_on_node": list(self.files.left) if self.files and self._fetched else [],
+            "fetch_error": self.fetch_error,
+        }
+
+    def _publish(self) -> None:
+        global _sweep_record
+        if self.scan_id is not None:
+            _sweep_record = (self.scan_id, self.record())
+
+    async def _files_stored(self) -> None:
+        self._publish()
+        await _persist_capture_now()
+
+    @property
+    def _lit(self) -> bool:
+        """Whether the sweeps switch a rig light on (it is switched off after each)."""
+        return self.plan.light != "off" and bool(model.rig_features.get("lights"))
+
+    # ── one sweep ──
+
+    async def sweep(self, src: ScanPathPoint, dst: ScanPathPoint | None,
+                    ring_first: ScanPathPoint | None) -> None:
+        """Turn the table from stop `src` on to stop `dst` with the laser on
+        while the node films, at `src`'s elevation. A sweep that leaves the
+        ring (`ring_first` given) goes on at least to that ring's first stop
+        + 360°, so the ring is closed; `dst` None is the closing sweep after
+        the last stop. Never raises but for a cancellation: a failed sweep is
+        recorded and only loses laser data; the rig is left with the spin
+        stopped, the film stopped, the laser and the sweep's light off."""
+        planned = (dst.az_deg - src.az_deg) % 360.0 if dst is not None else 0.0
+        if ring_first is not None:
+            planned = max(planned, ring_first.az_deg + 360.0 - src.az_deg)
+        start = model.az
+        turned = _Turned(start)
+        target = _wrap180(src.az_deg - start) + planned   # from `start`, unwrapped
+        travel = target - self.lead_deg
+        if travel <= 0:
+            return
+        to = dst if dst is not None else ring_first
+        segment: dict[str, Any] = {
+            "from": src.index, "to": to.index if to is not None else None,
+            "el_deg": src.el_deg, "az_from_deg": round(start, 3),
+            "az_to_deg": round(start + target, 3), "started": _now(),
+        }
+        deadline = (asyncio.get_running_loop().time() + _SWEEP_TIMEOUT_MARGIN_S
+                    + _SWEEP_TIMEOUT_FACTOR * travel / self.plan.speed_deg_s)
+        outcome, error = "done", None
+        model.update(scan_action="sweep")
+        try:
+            await self._film_turn(turned, travel, deadline)
+        except _SweepTimeout as exc:
+            outcome, error = "timeout", str(exc)
+        except _SweepStopped:
+            outcome = "stopped"
+        except asyncio.CancelledError:
+            outcome = "stopped"
+            raise
+        except Exception as exc:  # noqa: BLE001 — the sweep fails, the scan goes on
+            outcome, error = ("stopped" if _abort.is_set() else "failed"), str(exc)
+        finally:
+            # Shielded: this also runs when the scan task itself is cancelled.
+            await asyncio.shield(self._halt())
+            model.update(scan_action=None)
+            segment.update(turned_deg=round(turned.feed(model.az), 3), ended=_now(),
+                           outcome=outcome, direction=self.direction)
+            if error:
+                segment["error"] = error[:300]
+            self.segments.append(segment)
+            self._publish()
+        if outcome in ("timeout", "failed"):
+            _ui_log("E", f"sweep from point {src.index} {outcome}: {error} — its laser "
+                         "data is lost, the scan goes on")
+        await _persist_capture_now()
+
+    async def _film_turn(self, turned: _Turned, travel: float, deadline: float) -> None:
+        """Light, laser, film, spin until the azimuth has turned `travel`."""
+        from esp_proxy import esp
+
+        if model.rig_features.get("lights"):
+            await esp.light(self.plan.light)
+        await esp.laser(True)
+        try:
+            await camera_io.record_start(self.rec_id)
+        except camera_io.RecordError as exc:
+            self.filming = exc.status is None    # unanswered: it may have started
+            raise
+        self.filming = True
+        direction = self.direction or "cw"
+        self._spinning = True
+        await esp.spin("az", direction, self.step_hz)
+        if self.direction is None:
+            moved = await self._watch(turned, lambda deg: abs(deg) >= _DIRECTION_PROBE_DEG,
+                                      deadline, "to turn at all")
+            if moved < 0:
+                await esp.spin_stop("az")
+                direction = "ccw" if direction == "cw" else "cw"
+                await esp.spin("az", direction, self.step_hz)
+            self.direction = direction
+            _ui_log("I", f"sweep: the azimuth turns up with spin dir={direction}")
+        await self._watch(turned, lambda deg: deg >= travel, deadline, f"to turn {travel:.1f}°")
+        await esp.spin_stop("az")
+        self._spinning = False
+
+    async def _watch(self, turned: _Turned, done: Callable[[float], bool],
+                     deadline: float, what: str) -> float:
+        loop = asyncio.get_running_loop()
+        while True:
+            deg = turned.feed(model.az)
+            if done(deg):
+                return deg
+            if _abort.is_set():
+                raise _SweepStopped()
+            if loop.time() >= deadline:
+                raise _SweepTimeout(f"the table did not manage {what} in time "
+                                    f"(turned {deg:.1f}°)")
+            await asyncio.sleep(_SWEEP_WATCH_S)
+
+    async def _halt(self) -> None:
+        """Spin stopped, film stopped, laser and the sweep's light off — in
+        that order. A film stop that got no answer is tried again once the rig
+        is dark, `_RECORD_RETRY_PAUSE_S` apart. Never raises."""
+        await self._stop_spin()
+        await self._stop_film(1)
+        await _rig_outputs_off(light=self._lit, laser=True)
+        if self.filming:
+            await asyncio.sleep(_RECORD_RETRY_PAUSE_S)
+            await self._stop_film(_RECORD_ATTEMPTS - 1)
+            if self.filming:
+                _ui_log("E", "the capture node did not answer the stop of its film — it "
+                             "may still be filming, and no photo is taken while it may")
+
+    async def _stop_spin(self) -> None:
+        if self._spinning:
+            await _spin_stop_az()
+            self._spinning = False
+
+    async def _stop_film(self, attempts: int) -> None:
+        """`POST /record/stop`, tried `attempts` times `_RECORD_RETRY_PAUSE_S`
+        apart while it gets no answer. Never raises."""
+        for attempt in range(1, attempts + 1):
+            if not self.filming:
+                return
+            if attempt > 1:
+                await asyncio.sleep(_RECORD_RETRY_PAUSE_S)
+            try:
+                await camera_io.record_stop(self.rec_id)
+            except Exception as exc:  # noqa: BLE001
+                if not (isinstance(exc, camera_io.RecordError) and exc.status is not None):
+                    log.warning("record stop (attempt %d/%d): %s", attempt, attempts, exc)
+                    continue
+                # Answered: whatever it says, that recording is not filming.
+                log.warning("%s", exc)
+            self.filming = False
+
+    # ── the end ──
+
+    async def end(self) -> None:
+        """However the scan ends: the table stopped and the recording closed
+        (which stops the film), the background fetching ended. (The light and
+        the laser are switched off after each sweep, and once more by the
+        run's own teardown.) The rest of the files: `fetch_rest`, once the
+        photographs are stored. Idempotent."""
+        if self._ended:
+            return
+        self._ended = True
+        await asyncio.shield(self._still_and_close())
+        if self.files is not None:
+            # Shutting down: the file under way is dropped, not waited for.
+            await self.files.halt(now=_shutting_down)
+        self._publish()
+
+    async def fetch_rest(self) -> None:
+        """The files the node still holds, after the close — not while the
+        server is shutting down: they stay on the node then."""
+        if self.files is None:
+            return
+        if _shutting_down:
+            self.fetch_error = ("the server was shutting down: the files not fetched yet "
+                                "stay on the capture node")
+            _ui_log("W", f"recording {self.rec_id}: {self.fetch_error}")
+        else:
+            error = self.fetch_error = await self.files.finish()
+            self._fetched = True
+            if error is not None:
+                _ui_log("E", f"the sweep files of {self.rec_id} could not all be fetched: "
+                             f"{error} — they stay on the capture node")
+            elif self.files.left:
+                _ui_log("E", f"{len(self.files.left)} sweep file(s) of {self.rec_id} did not "
+                             "arrive intact — they stay on the capture node")
+        self._publish()
+        await _persist_capture_now()
+
+    async def _still_and_close(self) -> None:
+        """The spin stopped, then `POST /record/close` — tried
+        `_RECORD_ATTEMPTS` times `_RECORD_RETRY_PAUSE_S` apart while it gets
+        no answer (or a 5xx). Never raises; a recording that could not be
+        closed is in the manifest (`closed.error`) and told to the operator —
+        the node closes it itself after 60 s without the server."""
+        await self._stop_spin()
+        error: Exception | None = None
+        for attempt in range(1, _RECORD_ATTEMPTS + 1):
+            if attempt > 1:
+                await asyncio.sleep(_RECORD_RETRY_PAUSE_S)
+            try:
+                answer = await camera_io.record_close(self.rec_id)
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+                log.warning("record close (attempt %d/%d): %s", attempt, _RECORD_ATTEMPTS, exc)
+                if isinstance(exc, camera_io.RecordError) and exc.status is not None \
+                        and exc.status < 500:
+                    break                    # refused: asking again changes nothing
+                continue
+            self.filming = False
+            # The node's final word: the camera block, the rig log's statistics.
+            self.camera = answer.get("camera") or self.camera
+            self.rig = answer.get("rig") or self.rig
+            self.closed = {k: answer.get(k) for k in (
+                "state", "outcome", "reason", "frames", "chunks", "physical_ids", "error")}
+            return
+        self.closed = {"error": str(error)[:300]}
+        _ui_log("E", f"recording {self.rec_id} could not be closed: {error} — the capture "
+                     "node closes it itself after 60 s without the server; until then it "
+                     "may still be filming")
+
+
+async def _run_discrete(scan_id: str, plan: DiscretePlan, film: _Film | None = None) -> None:
     """Discrete loop: ring-grid points × per-point actions.
 
     Transient camera/ESP failures retry (`_with_retries`); a point that
     still fails is recorded in `failed_points` and SKIPPED — one hiccup must
     not discard the rest of a 30-minute sweep. Only
-    `_MAX_CONSECUTIVE_FAILED_POINTS` failures in a row abort the scan."""
+    `_MAX_CONSECUTIVE_FAILED_POINTS` failures in a row abort the scan.
+
+    With `plan.sweep` every move between two stops is a laser sweep filmed
+    on `film`, the recording `start_scan` opened (opened here when not
+    given); it is closed and its files brought in however the scan ends."""
     path = plan_scan_path(
         plan.el_start_deg, plan.el_max_deg, plan.el_steps, plan.az_step_deg,
     )
     actions: list[str] = list(plan.actions) or ["photo"]
     captures: list[dict[str, Any]] = []
     stores = _StoreQueue(scan_id, captures)
-    log.info("discrete scan %s started — %d points × %d actions",
-             scan_id, len(path), len(actions))
-    if any(a in ACTION_LIGHT or a == ACTION_LASER for a in actions):
+    log.info("discrete scan %s started — %d points × %d actions%s",
+             scan_id, len(path), len(actions), " with sweeps" if plan.sweep else "")
+    if plan.sweep is not None or any(a in ACTION_LIGHT or a == ACTION_LASER for a in actions):
         # A plan that lights its own photos starts from a dark rig: whatever
         # light or laser was left on by hand would otherwise be in the first
         # pose's plain photos and in no later ones (a lit action ends with the
@@ -760,11 +1383,22 @@ async def _run_discrete(scan_id: str, plan: DiscretePlan) -> None:
         await _rig_outputs_off(light=bool(features.get("lights")),
                                laser=bool(features.get("laser")))
     try:
-        await _sweep(scan_id, path, actions, stores)
+        if plan.sweep is not None:
+            if film is None:
+                film = await _Film.open(plan.sweep)
+            # One big transfer at a time: the sweep files queue with the photos.
+            film.begin(scan_id, stores._transfer)
+        await _sweep(scan_id, path, actions, stores, film)
     finally:
+        if film is not None:
+            await film.end()
         # Photos already taken still get stored, also after an abort or a
         # failure — they are on the phone or in memory, not yet in the pool.
+        # Before the rest of the sweep files: those keep on the node, and a
+        # server shutting down has time for the photos only.
         await stores.drain()
+        if film is not None:
+            await film.fetch_rest()
 
 
 async def _sweep(
@@ -772,15 +1406,31 @@ async def _sweep(
     path: list[ScanPathPoint],
     actions: list[str],
     stores: _StoreQueue,
+    film: _Film | None = None,
 ) -> None:
-    """The move → take loop of `_run_discrete`; stores run in ``stores``."""
+    """The move → take loop of `_run_discrete`; stores run in ``stores``.
+
+    With a `film`, the rig arrives at each stop from the one before it (on
+    the same ring or the ring before) by a sweep, and the last stop is
+    followed by a sweep that closes its ring. A stop the rig did not reach is
+    left by a plain move."""
     next_index = 0
     consecutive_failed = 0
+    #: The stop the rig stands on — where the next sweep starts.
+    at: ScanPathPoint | None = None
     for point in path:
         if _abort.is_set():
             log.info("scan %s aborted at point %d/%d",
                      scan_id, point.index, len(path))
             break
+
+        if film is not None and at is not None:
+            leaving = at.el_deg != point.el_deg
+            await film.sweep(at, point, _ring_first(path, at) if leaving else None)
+            if _abort.is_set():
+                log.info("scan %s aborted at point %d/%d", scan_id, point.index, len(path))
+                break
+        at = None
 
         try:
             await _with_retries(
@@ -797,14 +1447,20 @@ async def _sweep(
                     "rig looks down, aborting the scan"
                 ) from exc
             continue
+        at = point
 
         # Let the arm come to rest before the first photo, and let the pose
         # stream report where it rested — the capture records the live
         # encoder angles (see ORBITER_SCAN_MOVE_SETTLE_S in config.py).
         await asyncio.sleep(settings.scan_move_settle_s)
 
-        point_ok = True
-        for action in actions:
+        # Stills are taken between the sweeps, never while the node films.
+        point_ok = not (film is not None and film.filming)
+        if not point_ok:
+            _record_failed_point(point, "photos", RuntimeError(
+                "the capture node did not answer the stop of its film"))
+            await _persist_capture_now()
+        for action in (actions if point_ok else ()):
             if _abort.is_set():
                 break
             index = next_index
@@ -836,10 +1492,15 @@ async def _sweep(
                     "rig looks down, aborting the scan"
                 )
 
+    if film is not None and at is not None and not _abort.is_set():
+        # The last ring is closed too: on to its first stop + 360°.
+        await film.sweep(at, None, _ring_first(path, at))
 
-async def _run_motion_plan(scan_id: str, plan: MotionPlan) -> None:
+
+async def _run_motion_plan(scan_id: str, plan: MotionPlan, film: _Film | None = None) -> None:
     """Outer scan-runner: hold the scan lock, run the discrete sweep, ensure a
-    final manifest save + hardware idle state on exit."""
+    final manifest save + hardware idle state on exit. `film` is the
+    recording `start_scan` opened for a plan with sweeps."""
     from esp_proxy import esp
 
     try:
@@ -847,7 +1508,7 @@ async def _run_motion_plan(scan_id: str, plan: MotionPlan) -> None:
             model.update(scan_running=True)
             log.info("scan %s started", scan_id)
             try:
-                await _run_discrete(scan_id, plan.discrete)
+                await _run_discrete(scan_id, plan.discrete, film=film)
             except Exception as exc:  # noqa: BLE001
                 log.exception("scan %s failed", scan_id)
                 _ui_log("E", f"scan {scan_id} aborted: {exc}")
@@ -858,10 +1519,16 @@ async def _run_motion_plan(scan_id: str, plan: MotionPlan) -> None:
                     await camera_io.set_torch(False)
                 except Exception:  # noqa: BLE001
                     log.debug("torch-off teardown failed", exc_info=True)
+                # …the table, if a sweep left it turning…
+                sweep = plan.discrete.sweep
+                if sweep is not None and model.spinning_az:
+                    await asyncio.shield(_spin_stop_az())
                 # …and the rig's light and laser, if this plan used them (a
                 # plan that did not leaves the operator's lighting alone).
                 used = plan.discrete.actions
-                lit, lasered = any(a in ACTION_LIGHT for a in used), ACTION_LASER in used
+                lit = (any(a in ACTION_LIGHT for a in used)
+                       or (sweep is not None and sweep.light != "off"))
+                lasered = ACTION_LASER in used or sweep is not None
                 if lit or lasered:
                     await asyncio.shield(_rig_outputs_off(light=lit, laser=lasered))
                 model.update(scan_action=None)
@@ -876,9 +1543,10 @@ async def _run_motion_plan(scan_id: str, plan: MotionPlan) -> None:
 async def start_scan() -> dict[str, Any]:
     """Validate the MotionPlanner, open a fresh active scan, launch the loop.
     Raises with a human-readable message if anything's off."""
-    global _scan_task
+    global _scan_task, _shutting_down
     if _scan_lock.locked():
         raise RuntimeError("a scan is already running")
+    _shutting_down = False
     if model.calibration_running:
         raise RuntimeError("a geometry calibration is running")
     if model.calibration_status == "stale":
@@ -903,9 +1571,12 @@ async def start_scan() -> dict[str, Any]:
     )
     if not check:
         raise RuntimeError("discrete plan is empty — check params")
-    _check_rig_can(list(plan.discrete.actions))
+    sweep = plan.discrete.sweep
+    _check_rig_can(list(plan.discrete.actions), sweep)
 
     await camera_io.require_ready()
+    if sweep is not None:
+        await _check_node_records()
 
     # The sweep drives the rig for a long time: hold its control lease, and
     # stop the sweep if another client takes the rig over. Raises EspHeld —
@@ -914,11 +1585,18 @@ async def start_scan() -> dict[str, Any]:
 
     _abort.clear()
     await esp.acquire_run_lease(on_lost=_abort.set)
+    film: _Film | None = None
     try:
+        if sweep is not None:
+            # Before anything moves and before a scan is opened: a node that
+            # will not film refuses here, with its reason, at no cost.
+            film = await _Film.open(sweep)
         info = await new_active_scan(machine_captured=True)
         scan_id = info["scan_id"]
-        _scan_task = asyncio.create_task(_run_motion_plan(scan_id, plan))
+        _scan_task = asyncio.create_task(_run_motion_plan(scan_id, plan, film))
     except BaseException:
+        if film is not None:
+            await asyncio.shield(film.abandon())
         await esp.release()   # no run to give it back later
         raise
     return {"scan_id": scan_id, "total": info["total"], "mode": plan.mode}
@@ -942,10 +1620,14 @@ async def shutdown(timeout_s: float = 15.0) -> None:
     the rig is still open. The scan's own teardown — the light and the laser
     off, the manifest saved, the control lease released — needs that link;
     left to the event loop's shutdown it would run after the proxy closed and
-    could leave a light or the laser on."""
+    could leave a light or the laser on. In the time it has, the teardown
+    closes a recording and stores the photographs taken; sweep files not
+    fetched yet stay on the capture node (`_shutting_down`)."""
+    global _shutting_down
     task = _scan_task
     if task is None or task.done():
         return
+    _shutting_down = True
     _abort.set()
     task.cancel()
     try:

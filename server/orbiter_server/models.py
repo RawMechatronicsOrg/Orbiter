@@ -170,6 +170,10 @@ class Manifest(BaseModel):
     # continues past transient failures instead of dying; this is the honest
     # record of the gaps. See scan_task._record_failed_point.
     failed_points: list[dict[str, Any]] = Field(default_factory=list)
+    # A scan with sweeps (docs/SWEEP.md, "Scan with sweeps"): the plan, the
+    # capture node's `camera` block, the spin direction, one entry per sweep
+    # (`segments`) and the node's files fetched into `sweep/`. None otherwise.
+    sweep: dict[str, Any] | None = None
     notes: str = ""
     tags: list[str] = Field(default_factory=list)
     archived: bool = False
@@ -213,6 +217,35 @@ ACTION_LIGHT: dict[str, str] = {
 ACTION_LASER = "photo_laser"
 
 
+class SweepPlan(BaseModel):
+    """A scan with sweeps (docs/SWEEP.md, "Scan with sweeps"): every move from
+    one stop to the next is a laser sweep — the table turns at `speed_deg_s`
+    with the laser on, under `light`, while the capture node films. The video
+    settings go to the node's `POST /record/open` and have its limits;
+    `exposure_ns` / `iso` null keep the node's locked photo profile.
+    `lead_deg` is how far before the target the spin is stopped; null: the
+    pose stream's latency at the speed (`scan_task._SWEEP_LATENCY_S`)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    speed_deg_s: float = Field(default=3.0, gt=0, le=30)
+    light: Literal["off", "cross", "parallel", "neutral"] = "off"
+    chunk_s: float = Field(default=5.0, ge=1, le=60)
+    fps: int = Field(default=30, ge=1, le=120)
+    bitrate: int = Field(default=80_000_000, ge=1_000_000, le=1_000_000_000)
+    bitrate_mode: Literal["vbr", "cq"] = "vbr"
+    exposure_ns: int | None = Field(default=None, gt=0)
+    iso: int | None = Field(default=None, gt=0)
+    lead_deg: float | None = Field(default=None, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def _exposure_fits_a_frame(self) -> "SweepPlan":
+        if self.exposure_ns is not None and self.exposure_ns > 1_000_000_000 // self.fps:
+            raise ValueError(
+                f"exposure_ns = {self.exposure_ns} does not fit a frame at {self.fps} fps")
+        return self
+
+
 class DiscretePlan(BaseModel):
     """Elevation rings x azimuth step, with a per-point checked action list.
 
@@ -227,6 +260,8 @@ class DiscretePlan(BaseModel):
     el_steps: int = Field(default=4, ge=0)
     az_step_deg: float = 20.0
     actions: list[CaptureAction] = Field(default_factory=lambda: ["photo"])
+    # The laser sweeps between the stops; None: a stop-and-shoot scan.
+    sweep: SweepPlan | None = None
 
     @model_validator(mode="after")
     def _within_travel(self) -> "DiscretePlan":

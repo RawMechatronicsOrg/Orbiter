@@ -424,7 +424,7 @@ def test_the_end_of_a_run_switches_off_what_the_plan_used(
 
     monkeypatch.setattr(scan_task, "save_active_scan", nothing)
 
-    async def crash(_scan_id: str, _plan: Any) -> None:
+    async def crash(_scan_id: str, _plan: Any, film: Any = None) -> None:
         # The sweep dies between a switch-on and its switch-off (it cannot,
         # the `finally` is there — this is the second line of defence).
         bench.rig.light, bench.rig.laser_on = "cross", True
