@@ -89,6 +89,9 @@ except ImportError as exc:  # pragma: no cover - environment problem, not logic
         "machine model lives. Install both editable from the repo root:\n"
         "    pip install -e ./server -e ./native") from exc
 
+#: No point of the rig's scene is farther than this from the axis, mm.
+FAR_MM = 1000.0
+
 #: Flag bits of a machine sample (SWEEP.md, `GET /poses`).
 LASER, SPIN_AZ, SPIN_EL, MOTORS, MOVING = 1, 2, 4, 8, 16
 
@@ -111,24 +114,53 @@ class Chunk:
 @dataclass
 class Sweep:
     dir: Path
+    #: The phone session's session.json, or for a server scan its manifest.
     session: dict
     chunks: list[Chunk]
     #: Every record of every rig segment, in segment order and line order.
     records: list[dict]
     run: dict | None
+    #: A server scan with sweeps between its stops: where its photographs are.
+    captures_dir: Path | None = None
 
     @property
     def spec(self) -> dict:
         return self.session["sweep"]
 
+    @property
+    def is_scan(self) -> bool:
+        return self.captures_dir is not None
+
+    @property
+    def rings(self) -> list[float]:
+        """The planned ring elevations: a phone sweep's plan, or the planned
+        elevations of a scan's stops."""
+        if self.is_scan:
+            # a shot taken by hand is in the scan too, with no planned angles
+            return sorted({float(c["planned_el_deg"]) for c in self.session.get("captures", [])
+                           if c.get("planned_el_deg") is not None})
+        return [float(r) for r in (self.spec.get("plan", {}).get("rings_el_deg") or [])]
+
 
 def load(session_dir: Path | str) -> Sweep:
-    """Read a sweep session. Only files with their final names count — a
-    `.part` file is a write that did not finish."""
-    d = Path(session_dir)
-    session = json.loads((d / "session.json").read_text(encoding="utf-8"))
+    """Read a sweep: a phone session (`session.json` with a sweep block) or
+    a server scan with sweeps between its stops (`manifest.json` with one,
+    its photographs in the storage's `captures/`). Only files with their final
+    names count — a `.part` file is a write that did not finish."""
+    d = Path(session_dir).resolve()        # the scan's storage is found from its own path
+    captures_dir = None
+    if (d / "session.json").is_file():
+        session = json.loads((d / "session.json").read_text(encoding="utf-8"))
+        what = "session.json"
+    elif (d / "manifest.json").is_file():
+        session = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        what = "manifest.json"
+        captures_dir = d.parent.parent / "captures"           # {storage}/scans/<id> -> {storage}/captures
+    else:
+        raise ValueError(f"{d}: neither a phone session (session.json) nor a scan (manifest.json)")
     if not isinstance(session.get("sweep"), dict):
-        raise ValueError(f"{d}: session.json has no sweep block — not a sweep session")
+        raise ValueError(f"{d}: {what} has no sweep block — not a sweep")
+    camera = session["sweep"].get("camera") or {}
     sd = d / "sweep"
     chunks: list[Chunk] = []
     records: list[dict] = []
@@ -137,7 +169,7 @@ def load(session_dir: Path | str) -> Sweep:
             m = _VIDEO.match(p.name)
             if m:
                 side = json.loads(p.read_text(encoding="utf-8"))
-                size = tuple(side.get("size") or session["sweep"]["camera"]["video_size"])
+                size = tuple(side.get("size") or camera["video_size"])
                 chunks.append(Chunk(int(m.group(1)), p.with_suffix(".mp4"), side["frames"], size))
         for p in sorted(sd.iterdir(), key=lambda p: p.name):
             m = _RIG.match(p.name)
@@ -151,7 +183,7 @@ def load(session_dir: Path | str) -> Sweep:
     chunks.sort(key=lambda c: c.n)
     run_p = sd / "run.json"
     run = json.loads(run_p.read_text(encoding="utf-8")) if run_p.is_file() else None
-    return Sweep(d, session, chunks, records, run)
+    return Sweep(d, session, chunks, records, run, captures_dir)
 
 
 # ── clocks ──────────────────────────────────────────────────────────────────
@@ -773,7 +805,7 @@ def solve_plane(points: np.ndarray, tol_mm: float = 0.5, iters: int = 2000,
 
 def plane_from_table(px: np.ndarray, az: np.ndarray, el: np.ndarray, cam: Camera, model,
                      rings: Sequence[float], tiles: Sequence[Tile],
-                     tol_mm: float = 0.5) -> Plane:
+                     tol_mm: float = 0.5, correction=None) -> Plane:
     """Solve the laser plane from the stripe on the bare platform tiles.
 
     A tile pixel's ray meets its tile (posed in the map by the calibration,
@@ -787,7 +819,7 @@ def plane_from_table(px: np.ndarray, az: np.ndarray, el: np.ndarray, cam: Camera
     mask = table_stripe_mask(cam.rays(px)[:, :2], ring)
     hits_all, ring_all = [], []
     idx = np.nonzero(mask)[0]
-    for s, rays, R, t in posed_batches(px[idx], az[idx], el[idx], cam, model):
+    for s, rays, R, t in posed_batches(px[idx], az[idx], el[idx], cam, model, correction=correction):
         hits = surface_hits(rays, R, t, tiles)
         ok = np.all(np.isfinite(hits), axis=1)
         hits_all.append(hits[ok])
@@ -900,12 +932,17 @@ def machine_angles(phone_ns: np.ndarray, eps: Sequence[Epoch]) -> tuple[np.ndarr
 
 
 def posed_batches(px: np.ndarray, az: np.ndarray, el: np.ndarray, cam: Camera, model,
-                  batch: int = 500_000) -> Iterator[tuple[slice, np.ndarray, np.ndarray, np.ndarray]]:
+                  batch: int = 500_000, correction=None
+                  ) -> Iterator[tuple[slice, np.ndarray, np.ndarray, np.ndarray]]:
     """(slice, rays, R, t) for consecutive slices of the pixels: a pose per
-    pixel is nine floats of rotation, so a whole sweep does not fit at once."""
+    pixel is nine floats of rotation, so a whole sweep does not fit at once.
+    `correction` (a `sweepstops.PoseCorrection`) moves the machine model's
+    poses onto what the scan's stops measured."""
     for i in range(0, len(px), batch):
         s = slice(i, min(i + batch, len(px)))
         R, t = model.cameras_from_map(az[s], el[s])
+        if correction is not None:
+            R, t, _ = correction.apply(az[s], el[s], R, t)
         yield s, cam.rays(px[s]), R, t
 
 
@@ -958,7 +995,13 @@ _RING_RGB = np.array([[230, 80, 60], [240, 170, 40], [90, 190, 90], [60, 150, 23
 
 
 def process(session_dir: Path, calibration_dir: Path, out_dir: Path, plane_spec: str | None = None,
-            frame_step: int = 1, gpu: bool = True, half_s: float = 0.15, log=print) -> dict:
+            frame_step: int = 1, gpu: bool = True, half_s: float = 0.15, log=print,
+            stop_correction: bool = True, colmap_ply: Path | None = None,
+            voxel_mm: float = 0.25, near_mm: float = 1.0) -> dict:
+    """The whole chain for one sweep (phone session or scan with sweeps):
+    the laser cloud, and with `colmap_ply` the cloud merged with COLMAP's for
+    Poisson (`sweepmerge`). For a scan, the stops' tile poses correct the
+    machine model's poses first (`sweepstops`)."""
     sweep = load(session_dir)
     report = json.loads((Path(calibration_dir) / "report.json").read_text(encoding="utf-8"))
     model = mm.RigModel.from_json(report["rig"]["model"])
@@ -989,9 +1032,22 @@ def process(session_dir: Path, calibration_dir: Path, out_dir: Path, plane_spec:
     del az_all, el_all, posed, lit
     p_axis, u_axis = model.axis_in_map()
 
-    rings = sweep.spec.get("plan", {}).get("rings_el_deg") or []
+    rings = sweep.rings
     map_path = Path(calibration_dir) / "map.json"
     tiles = tiles_from_map(map_path) if map_path.is_file() else []
+
+    correction, stops_report = None, None
+    if sweep.is_scan and stop_correction:
+        from orbiter_native import sweepstops
+        if not map_path.is_file():
+            raise ValueError(f"no tile map at {map_path} for the stops' poses; "
+                             "run without the stop correction or give the run with its map")
+        stops = sweepstops.stop_poses(sweep.session.get("captures", []), sweep.captures_dir,
+                                      Path(calibration_dir), model, log=log)
+        correction = sweepstops.PoseCorrection.fit(stops)
+        stops_report = correction.holdout(stops)
+        log(f"stop correction: {stops_report}")
+
     if plane_spec:
         plane = plane_from_file(plane_spec)
     else:
@@ -999,30 +1055,62 @@ def process(session_dir: Path, calibration_dir: Path, out_dir: Path, plane_spec:
             raise ValueError(f"no tile map at {map_path} to solve the laser plane on; give --plane")
         pick = keep.size if keep.size <= 400_000 else 400_000
         sel = np.sort(np.random.default_rng(1).choice(keep.size, pick, replace=False))
-        plane = plane_from_table(px[sel], az_k[sel], el_k[sel], cam, model, rings, tiles)
+        plane = plane_from_table(px[sel], az_k[sel], el_k[sel], cam, model, rings, tiles,
+                                 correction=correction)
     log(f"laser plane: {plane.summary()}")
 
     X = np.full((keep.size, 3), np.nan, np.float32)            # mm, float32 is 1 um at 1 m
-    for s, rays, R, t in posed_batches(px, az_k, el_k, cam, model):
+    Cc = np.full((keep.size, 3), np.nan, np.float32)           # the camera centre that saw each point
+    for s, rays, R, t in posed_batches(px, az_k, el_k, cam, model, correction=correction):
         X[s] = to_map(plane.meet(rays), R, t)
+        Cc[s] = np.einsum("nji,nj->ni", R, -t)
+    # A pixel whose ray runs almost along the laser plane meets it metres away: no part of
+    # the rig is farther than this from the axis.
     good = np.all(np.isfinite(X), axis=1)
-    X = X[good]
+    good[good] = np.linalg.norm(X[good] - p_axis.astype(np.float32), axis=1) < FAR_MM
+    X, Cc = X[good], Cc[good]
     el = el_k[good]
     del px
     ring = ring_labels(el, rings) if rings else np.full(len(X), -1)
+    uncorrected = None
+    if correction is not None:
+        missing = correction.ring_of(el) < 0
+        uncorrected = {"points": int(missing.sum()),
+                       "rings": sorted({f"{r:g}" for r in el[missing].round().tolist()})}
+        if missing.any():
+            log(f"not corrected by the stops (too few tile poses on their ring): {uncorrected}")
     rgb =_RING_RGB[np.where(ring >= 0, ring % (len(_RING_RGB) - 1), len(_RING_RGB) - 1)]
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     write_ply(out / "sweep_map_mm.ply", X, rgb)
     idx = keep[good]
-    np.savez_compressed(out / "sweep_points.npz", xyz=X, ring=ring.astype(np.int8),
+    from orbiter_native import sweepmerge
+    colmap = sweepmerge.read_ply(Path(colmap_ply)) if colmap_ply else None
+    merged = sweepmerge.merge(X, Cc, None, voxel=voxel_mm)
+    sweepmerge.write_ply(out / "sweep_oriented_map_mm.ply", merged["xyz"], merged["nrm"], merged["rgb"])
+    tile_t = np.array([tl.t for tl in tiles]) if tiles else None
+    tile_n = np.array([tl.R[:, 2] for tl in tiles]) if tiles else None
+    merge_counts = None
+    if colmap is not None:
+        # Only laser points over the object go to Poisson: COLMAP's object cloud was cut to the
+        # object by its masks, the laser sees the tiles and the rim too.
+        keep_fn = None
+        if tiles:
+            ref = np.stack([colmap["x"], colmap["y"], colmap["z"]], 1)
+            keep_fn = lambda P: sweepmerge.footprint_mask(P, ref, p_axis, u_axis, tile_t, tile_n)  # noqa: E731
+        else:
+            log("no tile map: the laser goes into the merge uncropped")
+        both = sweepmerge.merge(X, Cc, colmap, voxel=voxel_mm, near=near_mm, keep=keep_fn)
+        sweepmerge.write_ply(out / "merged_map_mm.ply", both["xyz"], both["nrm"], both["rgb"])
+        merge_counts = {k: v for k, v in both.items() if not isinstance(v, np.ndarray)}
+        log(f"merged with COLMAP: {merge_counts}")
+    np.savez_compressed(out / "sweep_points.npz", xyz=X, cam=Cc, ring=ring.astype(np.int8),
                         frame=obs.frame[idx], chunk=obs.chunk[idx], px=obs.px[idx],
                         peak=obs.peak[idx], az=az_k[good].astype(np.float32),
                         el=el.astype(np.float32))
-    # height along the axis above the tiles (their median height), not the map's z
-    along = (X - p_axis.astype(np.float32)) @ u_axis.astype(np.float32)
-    table_h = float(np.median([(tl.t - p_axis) @ u_axis for tl in tiles])) if tiles else 0.0
+    # height along the axis above the nearest tile, not the map's z
+    above = sweepmerge.height_above_tiles(X, p_axis, u_axis, tile_t, tile_n) if tiles else None
     summary = {
         "schema": "orbiter.sweep.cloud.v1",
         "session": str(sweep.dir), "calibration": str(calibration_dir),
@@ -1035,10 +1123,14 @@ def process(session_dir: Path, calibration_dir: Path, out_dir: Path, plane_spec:
         "pixels_without_pose": int(len(obs.px) - keep.size - laser_off),
         "pixels_laser_off": laser_off,
         "points": int(len(X)),
-        "points_per_ring": {str(rings[i]) if i >= 0 else "none": int(np.count_nonzero(ring == i))
+        "points_per_ring": {f"{rings[i]:g}" if i >= 0 else "none": int(np.count_nonzero(ring == i))
                             for i in sorted(set(ring.tolist()))},
-        "points_above_tiles_4mm": int(np.count_nonzero(along - table_h > 4.0)) if tiles else None,
+        "points_above_tiles_4mm": int(np.count_nonzero(above > 4.0)) if tiles else None,
+        "uncorrected": uncorrected,
         "plane": plane.summary(),
+        "stops": stops_report,
+        "voxels": int(len(merged["xyz"])),
+        "merged": merge_counts,
         "laser_sync": laser_sync(eps, obs.per_frame),
         "axis_in_map": {"point": [round(float(v), 3) for v in p_axis],
                         "dir": [round(float(v), 5) for v in u_axis]},
@@ -1057,18 +1149,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                                     "default: solve from the table")
     ap.add_argument("--frame-step", type=int, default=1)
     ap.add_argument("--cpu", action="store_true", help="find the stripe on the CPU")
+    ap.add_argument("--colmap", type=Path,
+                    help="COLMAP fused cloud (map frame, mm, with normals) to merge with for Poisson")
+    ap.add_argument("--no-stop-correction", action="store_true",
+                    help="a scan: keep the machine model's poses as they are")
+    ap.add_argument("--voxel", type=float, default=0.25, help="mm, laser points averaged per voxel")
     a = ap.parse_args(argv)
-    for p, what in ((a.session / "session.json", "session"), (a.calibration / "report.json", "calibration")):
-        if not p.is_file():
-            print(f"refused: no {what} at {p}", file=sys.stderr)
-            return 2
+    if not ((a.session / "session.json").is_file() or (a.session / "manifest.json").is_file()):
+        print(f"refused: no session.json or manifest.json in {a.session}", file=sys.stderr)
+        return 2
+    if not (a.calibration / "report.json").is_file():
+        print(f"refused: no calibration at {a.calibration / 'report.json'}", file=sys.stderr)
+        return 2
+    if a.colmap and not a.colmap.is_file():
+        print(f"refused: no COLMAP cloud at {a.colmap}", file=sys.stderr)
+        return 2
     try:
-        s = process(a.session, a.calibration, a.out, a.plane, a.frame_step, not a.cpu)
+        s = process(a.session, a.calibration, a.out, a.plane, a.frame_step, not a.cpu,
+                    stop_correction=not a.no_stop_correction, colmap_ply=a.colmap, voxel_mm=a.voxel)
     except ValueError as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2
-    print(json.dumps({k: s[k] for k in ("points", "points_per_ring", "plane", "laser_sync", "epochs")},
-                     indent=1))
+    print(json.dumps({k: s[k] for k in ("points", "points_per_ring", "plane", "stops", "merged",
+                                        "laser_sync", "epochs")}, indent=1))
     return 0 if s["points"] else 1
 
 
