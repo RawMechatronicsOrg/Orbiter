@@ -158,6 +158,21 @@ class ModelState:
     spinning_el: bool = False
     # Raw /state.runner snapshot: {id, status, kind, result}.
     runner: dict[str, Any] | None = None
+    # Flash LEDs and line laser as /state reports them. None = this firmware
+    # does not report the field (a build from before it had the output).
+    light: str | None = None
+    laser: bool | None = None
+    # Who holds the rig's control lease (firmware /control/claim), as /state
+    # reports it: {"owner": None} when free, else {owner, label, expires_in_s,
+    # mine} — `mine` is True when the holder is this server. None = a
+    # firmware without the lease. A phone app drives the same rig in parallel
+    # with this server; this is how the UI says who is driving.
+    control: dict[str, Any] | None = None
+    # What the rig can do, from GET /health `capabilities` and the /state
+    # fields: {lights: [mode names] | None, laser, stop, control_lease}. The UI
+    # shows a control only when its entry says the rig has it.
+    rig_features: dict[str, Any] = field(default_factory=lambda: {
+        "lights": None, "laser": False, "stop": False, "control_lease": False})
     # Firmware-reported encoder zero offsets (az/el raw degrees).
     encoder_zero: dict[str, float] = field(default_factory=dict)
     # Phone IMU (from IP Webcam /sensors.json), published by phone_sensor:
@@ -326,6 +341,10 @@ class ModelState:
     scan_running: bool = False
     scan_progress: int = 0
     scan_total: int = 0
+    # The capture action the scan loop is carrying out right now (a
+    # `models.CaptureAction`, e.g. `photo_cross`), None between photos — the
+    # UI says which light the current photo uses.
+    scan_action: str | None = None
     current_scan_id: str | None = None
     # True while the active scan is an automated scan-loop run; False for a
     # manual shot-by-shot session.

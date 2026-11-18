@@ -12,13 +12,14 @@ The surviving command surface drives the two-axis turntable, captures photos
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from typing import Any, Awaitable, Callable
 
 import scan_task
 from drive import AXES, clamp_hz
-from esp_proxy import esp
+from esp_proxy import LIGHT_MODES, TAKEOVER_TTL_S, EspHeld, esp
 from geom.angles import EL_MAX, EL_MIN, clamp_el, is_el_valid
 from orbiter_model import model, motor_signature
 
@@ -442,6 +443,13 @@ async def _cmd_calibrate_geometry(args: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+#: The task running a geometry-calibration sweep, so `stop` can end it — the
+#: sweep has no loop flag of its own, and after a firmware /stop it would
+#: otherwise carry on to its next pose.
+_calibration_task: asyncio.Task[Any] | None = None
+_calibration_stopped = asyncio.Event()
+
+
 async def _cmd_reset_calibration(_args: dict[str, Any]) -> dict[str, Any]:
     """Forget the geometry calibration (Machine config → Reset calibration):
     the solved mount, corrections and geometry go back to their defaults, so
@@ -577,6 +585,60 @@ async def _cmd_motors(args: dict[str, Any]) -> dict[str, Any]:
     return await esp.motors(bool(args["enabled"]))
 
 
+async def _cmd_light(args: dict[str, Any]) -> dict[str, Any]:
+    """Switch the flash LEDs — `{mode}`: one of the modes the rig lists
+    (`model.rig_features.lights`; off / cross / parallel / neutral when it
+    lists none). One LED is lit at a time."""
+    modes = model.rig_features.get("lights") or list(LIGHT_MODES)
+    mode = args.get("mode")
+    if mode not in modes:
+        raise CommandError(f"light: mode must be one of {', '.join(modes)}")
+    return await esp.light(mode)
+
+
+async def _cmd_laser(args: dict[str, Any]) -> dict[str, Any]:
+    """Switch the line laser — `{enabled: bool}`. A real boolean only: a
+    laser must not come on because a string happened to be truthy."""
+    if not isinstance(args.get("enabled"), bool):
+        raise CommandError("laser: enabled must be true or false")
+    return await esp.laser(args["enabled"])
+
+
+async def _cmd_stop(_args: dict[str, Any]) -> dict[str, Any]:
+    """Stop the rig now, whoever is driving it: end this server's own runs
+    (a scan stops at its next point, a calibration sweep is cancelled) so they
+    do not start the next move, then the firmware's `POST /stop` — which it
+    takes from anyone and which aborts a move, a spin and a motor
+    calibration. See `esp_proxy.stop_all` for a firmware without it."""
+    scan_task.stop_scan()
+    if _calibration_task is not None and not _calibration_task.done():
+        _calibration_stopped.set()
+        _calibration_task.cancel()
+    return await esp.stop_all()
+
+
+async def _cmd_take_control(args: dict[str, Any]) -> dict[str, Any]:
+    """Claim the rig's control lease for this server — `{force?: bool}`.
+
+    Manual commands do not need the lease while nobody holds it. This is for
+    when somebody does: with `force` it takes the rig away from the holder
+    (the UI asks first), without it it renews a lease this server already has
+    — the UI repeats that while its page is open, so the take-over ends when
+    the operator leaves instead of on a timer in this process."""
+    if not await esp.claim(force=args.get("force") is True, ttl_s=TAKEOVER_TTL_S):
+        raise CommandError("take_control: this rig's firmware has no control lease")
+    return dict(model.control or {})
+
+
+async def _cmd_release_control(_args: dict[str, Any]) -> dict[str, Any]:
+    """Give the control lease back after a take-over."""
+    if esp.run_holds_lease:
+        raise CommandError(
+            "release_control: a run of this server holds control — stop the run instead")
+    await esp.release()
+    return dict(model.control or {})
+
+
 _ZERO_AXES = ("az", "el", "both")
 _ZERO_MODES = ("current", "explicit", "reset")
 
@@ -676,7 +738,17 @@ async def _cmd_motor_calibrate(args: dict[str, Any]) -> dict[str, Any]:
     busy = model.busy_reason()
     if busy:
         raise CommandError(f"motor_calibrate: {busy}")
-    return await esp.motor_calibrate(axis, arm_removed)
+    # The run lives in the firmware and takes minutes: hold the control lease
+    # until the firmware says it is over (refused with EspHeld when a phone is
+    # driving).
+    await esp.acquire_run_lease()
+    try:
+        result = await esp.motor_calibrate(axis, arm_removed)
+    except BaseException:
+        await esp.release()
+        raise
+    esp.release_when(lambda: not (model.motor_cal or {}).get("active"))
+    return result
 
 
 async def _cmd_motor_calibrate_cancel(_args: dict[str, Any]) -> dict[str, Any]:
@@ -861,6 +933,8 @@ async def _cmd_start_scan(args: dict[str, Any]) -> dict[str, Any]:
             raise CommandError(f"invalid motion_plan: {exc}") from exc
     try:
         return await scan_task.start_scan()
+    except EspHeld:
+        raise                    # keeps who holds the rig, for the UI
     except RuntimeError as exc:  # surface the human-readable reason to the UI
         raise CommandError(str(exc)) from exc
 
@@ -886,6 +960,11 @@ _COMMANDS: dict[str, Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = {
     "move": _cmd_move,
     "jog": _cmd_jog,
     "motors": _cmd_motors,
+    "light": _cmd_light,
+    "laser": _cmd_laser,
+    "stop": _cmd_stop,
+    "take_control": _cmd_take_control,
+    "release_control": _cmd_release_control,
     "spin": _cmd_spin,
     "spin_stop": _cmd_spin_stop,
     "motor_calibrate": _cmd_motor_calibrate,

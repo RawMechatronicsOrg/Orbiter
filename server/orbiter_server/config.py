@@ -36,6 +36,24 @@ class Settings(BaseSettings):
     # reseated and a fresh calibration is validated.
     az_harmonic_enabled: bool = False
 
+    # Scan loop timing (scan_task.py).
+    #
+    # scan_move_settle_s — pause between a move finishing and the first photo
+    # at that point. 0.8 s is what the geometry calibration waits at every
+    # pose before it shoots and reads the encoders (calibration._SETTLE_S):
+    # the mount transform every capture pose is computed with was solved from
+    # frames taken that long after a move, so scan photos are taken under the
+    # same condition — arm at rest, and a ~10 Hz pose stream that has reported
+    # the settled angles. 0 restores the old "shoot as the move returns".
+    #
+    # scan_light_settle_s — pause between switching a rig light or the laser
+    # and the photo taken under it. The LEDs switch at once; this is for the
+    # camera: about a dozen frames at 30 fps, so no frame still in the
+    # sensor pipeline from before the switch is the one that gets stored. A
+    # camera on auto exposure (IP Webcam) needs longer to re-meter — raise it.
+    scan_move_settle_s: float = 0.8
+    scan_light_settle_s: float = 0.4
+
     model_config = SettingsConfigDict(
         env_prefix="ORBITER_",
         env_file=".env",

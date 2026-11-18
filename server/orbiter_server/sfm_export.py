@@ -33,6 +33,7 @@ the same `GeomParams` used at capture time.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -41,7 +42,7 @@ from scipy.spatial.transform import Rotation
 import storage
 from config import settings
 from geom.pose import GeomParams, MountTransform, turntable_split_at
-from models import Manifest
+from models import Capture, Manifest
 
 
 _SCHEMA = "orbiter.sfm_priors.v1"
@@ -412,14 +413,33 @@ def build_rig(captures: list, geom: GeomParams) -> tuple[dict, list[dict]]:
     return rig, per_image
 
 
-def build_sfm_priors(scan_id: str) -> dict:
-    """Build the priors JSON for a stored scan, without writing it."""
+def under_light(light: str) -> Callable[[Capture], bool]:
+    """Which captures a reconstruction "by light" takes: those exposed under
+    the rig light `light` (`cross`, `parallel`, `neutral`, `off`), with the
+    laser not on — a laser stripe is never texture — and without the phone's
+    own torch, which is a light of its own that the rig's mode says nothing
+    about. Captures that do not say what lit them (older scans, a firmware
+    without lights) match nothing."""
+    return lambda cap: (cap.light == light and cap.laser is not True
+                        and cap.action != "photo_flash")
+
+
+def build_sfm_priors(scan_id: str, light: str | None = None) -> dict:
+    """Build the priors JSON for a stored scan, without writing it.
+
+    Every image carries the `light`, `laser` and `action` it was taken with.
+    With `light` given, only the captures `under_light(light)` are exported —
+    e.g. only the cross-polarised photos of a scan that shot every pose under
+    all three lights. `ValueError` when that leaves none."""
     manifest = storage.read_manifest(scan_id)
     from camera_adapter import photo_basename
 
+    wanted = under_light(light) if light else None
     images: list[dict] = []
     stored: list = []
     for cap in manifest.captures:
+        if wanted is not None and not wanted(cap):
+            continue
         try:
             storage.capture_path(cap.capture_id, "full")
         except FileNotFoundError:
@@ -438,14 +458,24 @@ def build_sfm_priors(scan_id: str) -> dict:
             "tx": tx, "ty": ty, "tz": tz,
             "az_deg": float(cap.az_deg),
             "el_deg": float(cap.el_deg),
+            # What lit the photo (None when the capture does not say).
+            "light": cap.light,
+            "laser": cap.laser,
+            "action": cap.action,
         })
         stored.append(cap)
 
+    if light and not images:
+        raise ValueError(
+            f"scan {scan_id} has no photos taken under the {light!r} light")
     payload = {
         "schema": _SCHEMA,
         "camera_intrinsics": build_camera_intrinsics(manifest),
         "images": images,
     }
+    if light:
+        payload["selection"] = {
+            "light": light, "images": len(images), "of": len(manifest.captures)}
     if stored:
         rig, per_image = build_rig(stored, _geom_params_from_state(_load_calibration_state()))
         for img, extra in zip(images, per_image):
@@ -457,10 +487,28 @@ def build_sfm_priors(scan_id: str) -> dict:
     return payload
 
 
-def write_sfm_priors(scan_id: str) -> Path:
-    """Write the priors JSON for a stored scan, return the path."""
-    payload = build_sfm_priors(scan_id)
-    out_path = settings.scans_dir / scan_id / _OUTPUT_NAME
+def priors_path(scan_id: str) -> Path:
+    return settings.scans_dir / scan_id / _OUTPUT_NAME
+
+
+def written_selection(scan_id: str) -> str | None:
+    """The light the priors file on disk was last exported for; None for all
+    photos, or when there is no readable file."""
+    try:
+        doc = json.loads(priors_path(scan_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    selection = doc.get("selection") if isinstance(doc, dict) else None
+    return selection.get("light") if isinstance(selection, dict) else None
+
+
+def write_sfm_priors(scan_id: str, light: str | None = None,
+                     payload: dict | None = None) -> Path:
+    """Write the priors JSON for a stored scan (`payload` when the caller has
+    already built it), return the path."""
+    if payload is None:
+        payload = build_sfm_priors(scan_id, light)
+    out_path = priors_path(scan_id)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False),
                         encoding="utf-8")

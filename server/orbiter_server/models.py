@@ -92,9 +92,17 @@ class CaptureMeta(BaseModel):
     # portrait/landscape. New clients use camera_preset instead.
     orientation: Literal["landscape", "portrait"] | None = None
     camera_preset: str | None = None
-    # MotionPlanner action that produced this capture (`photo`, `photo_flash`).
+    # MotionPlanner action that produced this capture (a `CaptureAction`).
     # None for manual `Take shot` and legacy captures.
     action: str | None = None
+    # What the rig lit the scene with when the photo was exposed, as the
+    # firmware reported it: the flash-LED mode (`off`, `cross`, `parallel`,
+    # `neutral`) and whether the line laser was on. Recorded for every
+    # capture, also a plain `photo` or a manual shot, so a reconstruction can
+    # pick its photos by light. None for a firmware without the output and
+    # for captures from before these fields existed.
+    light: str | None = None
+    laser: bool | None = None
     # CameraStreamer capture node only: the phone's shot id, the locked profile
     # fingerprint, and whether the camera reported exactly that profile
     # (`camera_io.shot_summary`). None for IP Webcam and legacy captures.
@@ -187,9 +195,22 @@ class ScanSummary(BaseModel):
 # "discrete") so the WS plan payload keeps a stable shape for the UI.
 
 CaptureAction = Literal[
-    "photo",                # plain photo (no flash)
+    "photo",                # plain photo: the rig's lights are left as they are
     "photo_flash",          # phone-camera torch on for the shot
+    "photo_cross",          # rig LED cross-polarised to the camera's filter
+    "photo_parallel",       # rig LED polarised parallel to the camera's filter
+    "photo_neutral",        # rig LED without a polariser
+    "photo_laser",          # line laser on, rig lights off
 ]
+
+#: The rig light (`POST /light` mode) each lit action shoots under.
+ACTION_LIGHT: dict[str, str] = {
+    "photo_cross": "cross",
+    "photo_parallel": "parallel",
+    "photo_neutral": "neutral",
+}
+#: The action that shoots with the line laser on.
+ACTION_LASER = "photo_laser"
 
 
 class DiscretePlan(BaseModel):

@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -376,18 +377,35 @@ class PhotoMaterializeResult:
         return self.linked + self.already_present
 
 
-def materialize_scan_photos(scan_id: str) -> PhotoMaterializeResult:
+def materialize_scan_photos(
+    scan_id: str, keep: Callable[[Capture], bool] | None = None,
+) -> PhotoMaterializeResult:
     """Link or copy capture originals into ``scans/<id>/photos/``.
 
     Scans keep photos in the global ``captures/`` pool; COLMAP expects a
     ``photos/*.jpg`` tree next to the session manifest (same layout as the
-    scan ZIP export). Hard-links when possible, copies as a fallback."""
+    scan ZIP export). Hard-links when possible, copies as a fallback.
+
+    With ``keep``, only the captures it accepts are staged and the others are
+    taken out of ``photos/`` again — COLMAP reads every file in that
+    directory, so a selection (photos under one light) has to be the whole of
+    it. Only the link in ``photos/`` goes, and only while the pool still holds
+    the original: a staged file whose original is gone is the last copy of
+    that photo and is left where it is."""
     manifest = read_manifest(scan_id)
     photos_dir = _scan_dir(scan_id) / "photos"
     photos_dir.mkdir(parents=True, exist_ok=True)
+    kept_names = {_photo_filename(c) for c in manifest.captures
+                  if keep is None or keep(c)}
     linked = already = missing = 0
     for cap in manifest.captures:
         dest = photos_dir / _photo_filename(cap)
+        if keep is not None and not keep(cap):
+            # Never a name a selected capture also stages under.
+            if dest.name not in kept_names and _capture_dir(cap.capture_id).joinpath(
+                    ORIGINAL_NAME).is_file():
+                dest.unlink(missing_ok=True)
+            continue
         if dest.is_file() and dest.stat().st_size > 0:
             already += 1
             continue

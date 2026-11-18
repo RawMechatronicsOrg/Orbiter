@@ -69,6 +69,10 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        # A scan or a calibration sweep in flight ends first, while the rig
+        # link is still up: its teardown switches the rig's light and laser
+        # off and gives the control lease back.
+        await scan_task.shutdown()
         await scan_task.stop_autosave()
         await camera_io.monitor.stop()
         await camera_stream.stop()

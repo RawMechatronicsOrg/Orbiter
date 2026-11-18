@@ -224,6 +224,8 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(scan_task.storage, "save_capture_with_thumb", save)
     monkeypatch.setattr(scan_task, "_persist_capture_now", nothing)
     monkeypatch.setattr(scan_task, "_OP_BACKOFF_S", (0.0, 0.0))
+    # No pause between a move and its photo here: the timeline is what is tested.
+    monkeypatch.setattr(scan_task.settings, "scan_move_settle_s", 0.0)
     model.update(captures=[], scan_failed_points=[], scan_progress=0)
     scan_task._abort.clear()
     return timeline

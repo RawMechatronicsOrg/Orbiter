@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 import commands
+from esp_proxy import EspHeld
 
 log = logging.getLogger("orbiter.routes.command")
 
@@ -39,6 +40,9 @@ async def run_command(name: str, args: dict[str, Any] | None = None) -> dict[str
         return {"ok": True, "result": await commands.dispatch(name, args or {})}
     except commands.CommandError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except EspHeld as exc:
+        # Another client holds the rig's control lease.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("")

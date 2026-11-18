@@ -1,6 +1,6 @@
 import asyncio
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel
 
@@ -8,7 +8,8 @@ import scan_task
 import storage
 from models import CreateScanReq, Manifest, ScanSummary
 from orbiter_model import model
-from sfm_export import write_sfm_priors
+from config import settings
+from sfm_export import build_sfm_priors, under_light, write_sfm_priors, written_selection
 
 router = APIRouter(prefix="/scans", tags=["scans"])
 
@@ -117,7 +118,10 @@ async def delete_scan(scan_id: str) -> dict:
 
 
 @router.post("/{scan_id}/sfm_priors")
-def export_sfm_priors(scan_id: str) -> dict:
+def export_sfm_priors(
+    scan_id: str,
+    light: str | None = Query(None, pattern="^[a-z_]{1,24}$"),
+) -> dict:
     """Export SfM priors for the given scan as `sfm_priors.json` and stage
     the session for COLMAP.
 
@@ -129,12 +133,36 @@ def export_sfm_priors(scan_id: str) -> dict:
     `docs/COLMAP.md` for the schema.
     """
     try:
-        photos = storage.materialize_scan_photos(scan_id)
-        path = write_sfm_priors(scan_id)
+        # Built first, in memory: an empty selection is refused before
+        # anything on disk changes.
+        payload = build_sfm_priors(scan_id, light)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail=f"scan {scan_id} not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    previous = written_selection(scan_id)
+    try:
+        photos = storage.materialize_scan_photos(
+            scan_id, under_light(light) if light else None)
+    except OSError as exc:
+        # E.g. a staged photo held open by a viewer or a COLMAP run. The
+        # priors file is not rewritten: it still describes the old staging.
+        raise HTTPException(
+            status_code=409,
+            detail=f"could not stage the photos for COLMAP ({exc}) — "
+                   "sfm_priors.json was left as it was")
+    path = write_sfm_priors(scan_id, light, payload=payload)
+    # COLMAP's workspace keeps the features of every image it has seen and
+    # resumes an earlier dense run: it would not notice another selection.
+    warning = None
+    if previous != light and (settings.scans_dir / scan_id / "colmap").exists():
+        warning = (
+            "this scan has a colmap/ workspace built from another selection of "
+            "photos — remove or rename it before running COLMAP on this one")
     return {
         "path": str(path),
+        "light": light,
+        "warning": warning,
         "photos_ready": photos.ready,
         "photos_missing": photos.missing,
     }

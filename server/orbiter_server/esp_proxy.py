@@ -13,6 +13,13 @@ Live state has two paths, primary + fallback:
 
 Commands (`/move`, `/calibrate`, ...) are request/response over REST.
 
+This server is no longer the only client: a phone app drives the same rig
+directly. The firmware arbitrates with a control lease (`/control/claim`), and
+this proxy is a polite client of it — it claims the lease for its own long
+runs (`run_lease`), renews it, sends `X-Orbiter-Owner` while it holds it, and
+reports a refusal as `EspHeld` so the UI can say who is driving. Every part of
+that degrades to the old behaviour on a firmware without the lease.
+
 See API.md (`GET /ws/log`, `GET /state`) for the contracts.
 """
 
@@ -23,6 +30,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import AsyncIterator
 from typing import Any, Callable
 
 import httpx
@@ -73,11 +81,67 @@ _EL_SPIN_FROZEN_S = 0.6
 #: After a guard stop, frames still flagging the spin are ignored this long.
 _EL_GUARD_QUIET_S = 1.5
 
+#: `light`, `laser` and `control` are in /state only, not in the pose stream,
+#: so /state is also read this often while the stream is fresh (the same
+#: cadence the throttled poll keeps up during a scan).
+_STATE_REFRESH_S = 2.0
+#: POST /light modes of a firmware that reports `light` but no capability
+#: list (GET /health `capabilities.lights.modes`).
+LIGHT_MODES = ("off", "cross", "parallel", "neutral")
+
+#: This server's identity on the rig's control lease. Stable across restarts,
+#: so a restarted server renews the lease it held instead of being refused.
+LEASE_OWNER = "orbiter-server"
+LEASE_LABEL = "Orbiter server"
+#: A run's lease: claimed for this long, renewed this often. Three renewals
+#: fit in one term, so a couple of lost requests do not drop the lease — and
+#: a server that dies mid-run frees the rig within the term.
+_LEASE_TTL_S = 30
+_LEASE_RENEW_S = 10.0
+#: A take-over from the UI: one long term, renewed by the UI while its page
+#: is open (commands.take_control), so it ends with the operator, not a timer
+#: in this process.
+TAKEOVER_TTL_S = 120
+#: After a motor calibration is started, /state may still say it is not
+#: running for a moment; do not release its lease on that.
+_HOLD_GRACE_S = 3.0
+#: How long an unanswered GET /health (capabilities) is left alone.
+_CAPS_RETRY_S = 10.0
+#: Requests that start motion. One of these still waiting for the HTTP
+#: channel when `stop_all` runs is dropped instead of being sent after it.
+_MOTION_PATHS = frozenset({"/move", "/spin", "/motor/calibrate"})
+
 LogCallback = Callable[[dict[str, Any]], None]
 
 
 class EspError(RuntimeError):
     """A firmware command was rejected or the device is unreachable."""
+
+    #: The firmware's HTTP status when it answered; None when it did not.
+    status: int | None = None
+
+
+class EspHeld(EspError):
+    """The rig's control lease is held by someone else (firmware 409 `held`).
+    `holder` is who: `{owner, label, expires_in_s}`."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self.status = 409
+        self.holder = {
+            "owner": str(data.get("owner") or ""),
+            "label": str(data.get("label") or data.get("owner") or "another client"),
+            "expires_in_s": _seconds(data.get("expires_in_s")),
+        }
+        super().__init__(
+            f"the rig is controlled by {self.holder['label']} "
+            f"({self.holder['expires_in_s']:.0f} s left on its lease)")
+
+
+def _seconds(value: Any) -> float:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class EspBusy(EspError):
@@ -116,6 +180,30 @@ class EspProxy:
         self._el_guard_quiet_until = 0.0
         self._el_watchdog: asyncio.Task[None] | None = None
         self._el_stop_task: asyncio.Task[None] | None = None
+        #: monotonic ts of the last /state answer applied.
+        self._last_state_at = 0.0
+        #: GET /health `capabilities` of the current device: a dict once read,
+        #: {} when its firmware reports none, None while unknown.
+        self._caps: dict[str, Any] | None = None
+        #: Which of light / laser / control the last /state carried.
+        self._state_keys: frozenset[str] = frozenset()
+        #: Control lease: monotonic deadline until which this server holds it
+        #: (0 = not held), the renewal task of a run, what to call when the
+        #: lease is taken away, and the task that releases it when a
+        #: firmware-side run ends.
+        self._lease_until = 0.0
+        self._lease_renew: asyncio.Task[None] | None = None
+        self._on_lease_lost: Callable[[], None] | None = None
+        self._lease_hold: asyncio.Task[None] | None = None
+        #: True from the moment a run of this server starts taking the rig
+        #: until its `release` — one run at a time (`acquire_run_lease`).
+        self._run_active = False
+        #: Counts `stop_all` calls. A motion request notes it when it is made
+        #: and is dropped if it changed by the time the request could be sent.
+        self._stop_seq = 0
+        #: Not before this monotonic time is GET /health asked again after it
+        #: failed to answer.
+        self._caps_retry_at = 0.0
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -165,6 +253,13 @@ class EspProxy:
     async def _retarget(self, new_ip: str) -> None:
         self._set_endpoints(new_ip)
         self._state_seen = False
+        # Another device: what the old one could do, and a lease on it, mean
+        # nothing here.
+        self._caps = None
+        self._caps_retry_at = 0.0
+        self._state_keys = frozenset()
+        self._publish_features()
+        self._drop_lease()
         old_client = self._client
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -188,6 +283,10 @@ class EspProxy:
 
     async def stop(self) -> None:
         self._stopping.set()
+        # Hand the rig back before going: a lease left behind would lock the
+        # phone out until it ran out.
+        with contextlib.suppress(Exception):
+            await self.release()
         for task in (self._stream_task, self._poll_task):
             if task is not None:
                 task.cancel()
@@ -317,13 +416,50 @@ class EspProxy:
         """One `GET /state` each time the stream (re)connects. The encoder
         zeros are not in the pose frames, and the /state poll stays dormant
         while the stream is fresh — without this the UI would never see them."""
+        self._caps = None   # a (re)connect may be a reboot into other firmware
+        self._caps_retry_at = 0.0
         for attempt in range(3):
             try:
                 await self.fetch_state()
-                return
+                break
             except Exception as exc:  # noqa: BLE001 — retried, then the next connect
                 log.debug("ESP /state hydrate failed (%d/3): %s", attempt + 1, exc)
                 await asyncio.sleep(1.0)
+        await self._read_capabilities()
+
+    async def _read_capabilities(self) -> None:
+        """GET /health once per device connection, for its `capabilities`.
+        A firmware from before the field answers without it: that is `{}`,
+        "reports none", and is not asked again. An unanswered request leaves
+        it unknown; it is asked again after `_CAPS_RETRY_S`, not on every
+        /state poll — when the stream is down that poll is all that keeps
+        `wait_for_task` informed, and it must not queue behind a dead /health."""
+        if self._caps is not None or time.monotonic() < self._caps_retry_at:
+            return
+        try:
+            health = await self.get_json("/health")
+        except EspError as exc:
+            log.debug("ESP /health (capabilities) failed: %s", exc)
+            self._caps_retry_at = time.monotonic() + _CAPS_RETRY_S
+            return
+        caps = health.get("capabilities") if isinstance(health, dict) else None
+        self._caps = caps if isinstance(caps, dict) else {}
+        self._publish_features()
+
+    def _publish_features(self) -> None:
+        """`model.rig_features` from the capability list and, for a firmware
+        that has an output but no list yet, from the fields /state carries."""
+        caps = self._caps or {}
+        lights = caps.get("lights")
+        modes = lights.get("modes") if isinstance(lights, dict) else None
+        if not (isinstance(modes, list) and modes):
+            modes = list(LIGHT_MODES) if "light" in self._state_keys else None
+        self.model.update(rig_features={
+            "lights": [str(m) for m in modes] if modes else None,
+            "laser": caps.get("laser") is True or "laser" in self._state_keys,
+            "stop": bool(caps.get("stop")),
+            "control_lease": bool(caps.get("control_lease")) or "control" in self._state_keys,
+        })
 
     async def _poll_loop(self) -> None:
         """REST `/state` fallback. Dormant while the /ws/log `pose` stream is
@@ -334,11 +470,18 @@ class EspProxy:
                 # ~2 s while throttled (sweep/scan in flight), ~0.25 s otherwise.
                 2.0 if self._poll_throttled else _POLL_INTERVAL_S,
             )
+            now = time.monotonic()
+            fresh = now - self._last_pose_at < _POSE_STALE_S
             if (
                 not self._poll_throttled
-                and time.monotonic() - self._last_pose_at < _POSE_STALE_S
+                and fresh
+                and now - self._last_state_at < _STATE_REFRESH_S
             ):
-                continue  # stream is delivering — stay out of the way
+                # Stream is delivering — stay out of the way, except for the
+                # slow refresh of what only /state carries (light, laser,
+                # who holds control).
+                continue
+            self._last_state_at = now   # the attempt counts, whatever comes of it
             # Under throttle we ALWAYS poll (even if WS log is fresh) so
             # `wait_for_task` has a guaranteed runner.status refresh
             # within ~2 s even if the WS log frame is delayed/dropped.
@@ -349,6 +492,9 @@ class EspProxy:
                     resp = await self._client.get("/state")  # type: ignore[union-attr]
                 resp.raise_for_status()
                 self._apply_state(resp.json())
+                await self._read_capabilities()
+                if fresh:
+                    continue   # a refresh beside a live stream: nothing degraded
                 if not self._degraded_logged:
                     self._degraded_logged = True
                     log.warning("ESP /ws/log stream silent — using /state poll")
@@ -365,8 +511,14 @@ class EspProxy:
                 log.debug("ESP /state poll transient %s: %s",
                           type(exc).__name__, exc)
             except Exception as exc:  # noqa: BLE001
+                if fresh:
+                    # The stream says the device is there; one failed refresh
+                    # beside it is not "offline".
+                    log.debug("ESP /state refresh failed: %s", exc)
+                    continue
                 if self.model.esp_online:
                     log.warning("ESP /state poll failed: %s", exc)
+                self._caps = None   # it may come back as other firmware
                 self.model.update(esp_online=False, runner=None)
 
     def _apply_state(self, data: dict[str, Any]) -> None:
@@ -396,7 +548,15 @@ class EspProxy:
         if isinstance(motor_cal, dict):
             patch.update(self._motor_cal_patch(
                 bool(motor_cal.get("active")), motor_cal.get("az"), motor_cal.get("el")))
+        # Lights, laser and the control lease: None for a firmware whose
+        # /state does not carry the field, so the UI can leave the control out.
+        light, laser, control = data.get("light"), data.get("laser"), data.get("control")
+        patch["light"] = light if isinstance(light, str) else None
+        patch["laser"] = laser if isinstance(laser, bool) else None
+        patch["control"] = self._control(control) if isinstance(control, dict) else None
+        keys = frozenset(k for k in ("light", "laser", "control") if patch[k] is not None)
         self._state_seen = True
+        self._last_state_at = time.monotonic()
         runner = data.get("runner")
         if isinstance(runner, dict) and runner.get("id"):
             patch["runner"] = {
@@ -405,8 +565,25 @@ class EspProxy:
                 "result": runner.get("result"),
             }
         self.model.update(**patch)
+        if keys != self._state_keys:
+            self._state_keys = keys
+            self._publish_features()
+        self._sync_lease(patch["control"])
         if "el" in patch:
             self._guard_el_spin(patch["el"])
+
+    @staticmethod
+    def _control(control: dict[str, Any]) -> dict[str, Any]:
+        """/state `control` as the model carries it."""
+        owner = control.get("owner")
+        if not owner:
+            return {"owner": None}
+        return {
+            "owner": str(owner),
+            "label": str(control.get("label") or owner),
+            "expires_in_s": _seconds(control.get("expires_in_s")),
+            "mine": owner == LEASE_OWNER,
+        }
 
     def _motor_cal_patch(self, active: bool, az: Any, el: Any) -> dict[str, Any]:
         """`motor_cal` + the `axes` derived from it, from either /state or
@@ -575,15 +752,23 @@ class EspProxy:
     # what keeps long sweeps reliable. Cheap relative to the move itself.
     _MOVE_SETTLE_S = 0.12
 
-    async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def _post(self, path: str, body: dict[str, Any], *,
+                    _adopted: bool = False) -> dict[str, Any]:
         if self._client is None:
             raise EspError("ESP proxy not started")
+        stop_seq = self._stop_seq
         async with self._http_lock:
+            if path in _MOTION_PATHS and stop_seq != self._stop_seq:
+                # Stop was pressed while this waited for the channel.
+                raise EspError(f"{path}: not sent — the rig was stopped")
             last_exc: Exception | None = None
             resp = None
+            # While this server holds the control lease its requests carry
+            # its owner id — without it the firmware answers 409 `held`.
+            headers = {"X-Orbiter-Owner": LEASE_OWNER} if self.holds_lease else None
             for attempt in range(self._POST_RETRIES):
                 try:
-                    resp = await self._client.post(path, json=body)
+                    resp = await self._client.post(path, json=body, headers=headers)
                     last_exc = None
                     break
                 except self._RETRY_EXC as exc:
@@ -612,8 +797,8 @@ class EspProxy:
             # task. Re-post with a tiny backoff; the runner clears
             # `s_busy` within ~10-50 ms.
             for busy_attempt in range(self._BUSY_RETRIES):
-                if resp.status_code != 409:
-                    break
+                if resp.status_code != 409 or _held(resp) is not None:
+                    break   # `held` is someone else's lease, not a busy runner
                 if busy_attempt + 1 >= self._BUSY_RETRIES:
                     break
                 log.debug(
@@ -622,7 +807,7 @@ class EspProxy:
                 )
                 await asyncio.sleep(self._BUSY_BACKOFF_S)
                 try:
-                    resp = await self._client.post(path, json=body)
+                    resp = await self._client.post(path, json=body, headers=headers)
                 except self._RETRY_EXC as exc:
                     raise EspError(
                         f"{path}: {type(exc).__name__}: {exc}",
@@ -631,9 +816,28 @@ class EspProxy:
                     raise EspError(
                         f"{path}: {type(exc).__name__}: {exc}",
                     ) from exc
-        data: dict[str, Any] = resp.json() if resp.content else {}
+        held = _held(resp)
+        if held is not None:
+            if held.get("owner") == LEASE_OWNER and headers is None and not _adopted:
+                # Refused by a lease that is this server's own, sent without
+                # the owner id: it was claimed before a restart, or the answer
+                # to a claim was lost. Take it up and send again as its owner.
+                self._lease_until = time.monotonic() + (
+                    _seconds(held.get("expires_in_s")) or 1.0)
+                return await self._post(path, body, _adopted=True)
+            if self._lease_until:
+                self._lease_lost(held)   # we believed we held it
+            raise EspHeld(held)
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:   # a 404 page from a firmware without the route
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
         if resp.status_code >= 400:
-            raise EspError(data.get("message") or f"{path}: HTTP {resp.status_code}")
+            exc = EspError(data.get("message") or f"{path}: HTTP {resp.status_code}")
+            exc.status = resp.status_code
+            raise exc
         return data
 
     async def get_json(self, path: str) -> dict[str, Any]:
@@ -663,9 +867,11 @@ class EspProxy:
             raise EspError("ESP proxy not started")
         try:
             async with self._http_lock:
+                headers = {"Content-Type": "application/octet-stream"}
+                if self.holds_lease:
+                    headers["X-Orbiter-Owner"] = LEASE_OWNER
                 resp = await self._client.post(
-                    "/ota", content=image, timeout=_OTA_TIMEOUT_S,
-                    headers={"Content-Type": "application/octet-stream"},
+                    "/ota", content=image, timeout=_OTA_TIMEOUT_S, headers=headers,
                 )
         except httpx.HTTPError as exc:
             raise EspError(f"/ota: {type(exc).__name__}: {exc}") from exc
@@ -801,6 +1007,245 @@ class EspProxy:
     async def motors(self, enabled: bool) -> dict[str, Any]:
         return await self._post("/motors", {"enabled": enabled})
 
+    async def light(self, mode: str) -> dict[str, Any]:
+        """Switch the flash LEDs: one of the rig's light modes, `off` included."""
+        result = await self._optional("/light", {"mode": mode}, "light control")
+        self.model.update(light=str(result.get("mode", mode)))
+        return result
+
+    async def laser(self, enabled: bool) -> dict[str, Any]:
+        """Switch the line laser."""
+        result = await self._optional("/laser", {"enabled": enabled}, "laser output")
+        self.model.update(laser=bool(result.get("enabled", enabled)))
+        return result
+
+    async def _optional(self, path: str, body: dict[str, Any], what: str) -> dict[str, Any]:
+        """POST to a route an older firmware does not have, saying so."""
+        try:
+            return await self._post(path, body)
+        except EspError as exc:
+            if exc.status in (404, 405):
+                missing = EspError(f"this rig's firmware has no {what} (POST {path})")
+                missing.status = exc.status
+                raise missing from None
+            raise
+
+    async def stop_all(self) -> dict[str, Any]:
+        """Stop everything that moves: `POST /stop` aborts a move, a spin and
+        a motor calibration, and the firmware takes it from anyone, whoever
+        holds control. Sent on a client of its own so it never waits behind a
+        request holding the shared channel. A motion request of this server
+        that was still waiting for that channel is dropped, not sent after
+        the stop (`_stop_seq`).
+
+        (Not `stop`: that is this proxy's own shutdown.)
+
+        A firmware without `/stop` (it answers 404, or lists no `stop`
+        capability) gets what it does have: the spinning axes stopped and a
+        motor calibration cancelled. It has no way to abort a closed-loop move.
+        """
+        self._stop_seq += 1
+        if self._caps is None or self._caps.get("stop"):
+            try:
+                async with self._stop_client() as c:
+                    resp = await c.post("/stop", json={})
+            except httpx.HTTPError as exc:
+                raise EspError(f"/stop: {type(exc).__name__}: {exc}") from exc
+            if resp.status_code < 400:
+                if self._el_watchdog is not None:
+                    self._el_watchdog.cancel()   # a deliberate stop, as in spin_stop
+                return {"status": "ok", "stopped": "all"}
+            if resp.status_code not in (404, 405):
+                raise EspError(f"/stop: HTTP {resp.status_code}")
+        stopped: list[str] = []
+        # Only axes reported spinning: this firmware's /spin/stop with nothing
+        # spinning releases the motion mutex a running move holds.
+        spinning = [a for a in ("az", "el") if getattr(self.model, f"spinning_{a}")]
+        if spinning:
+            await self.spin_stop("both" if len(spinning) == 2 else spinning[0])
+            stopped.append("spin")
+        if (self.model.motor_cal or {}).get("active"):
+            await self.motor_calibrate_cancel()
+            stopped.append("motor calibration")
+        return {
+            "status": "ok", "stopped": stopped,
+            "message": "this firmware has no /stop: spins and a motor calibration "
+                       "are stopped, a move in flight runs to its end",
+        }
+
+    # ── control lease ───────────────────────────────────────────────────────
+
+    @property
+    def holds_lease(self) -> bool:
+        """Whether this server holds the rig's control lease right now."""
+        return time.monotonic() < self._lease_until
+
+    @property
+    def run_holds_lease(self) -> bool:
+        """Whether a run of this server (not a UI take-over) holds the lease."""
+        return self._lease_renew is not None and not self._lease_renew.done()
+
+    async def claim(self, *, force: bool = False, ttl_s: int = _LEASE_TTL_S) -> bool:
+        """Claim or renew the control lease for this server.
+
+        True when it is held. False when the firmware has no lease (it answers
+        404): there is nothing to hold and nobody to ask, so callers carry on
+        as before the lease existed. `EspHeld` when someone else holds it and
+        `force` is not set; with `force` the firmware hands it over.
+        """
+        try:
+            data = await self._post("/control/claim", {
+                "owner": LEASE_OWNER, "label": LEASE_LABEL,
+                "ttl_s": ttl_s, "force": force})
+        except EspHeld:
+            raise
+        except EspError as exc:
+            if exc.status in (404, 405):
+                return False
+            raise
+        expires = _seconds(data.get("expires_in_s")) or float(ttl_s)
+        self._lease_until = time.monotonic() + expires
+        self.model.update(control={
+            "owner": LEASE_OWNER, "label": LEASE_LABEL,
+            "expires_in_s": expires, "mine": True})
+        return True
+
+    def _drop_lease(self) -> None:
+        """Forget the lease on this side — tasks, callback, deadline, the
+        run flag — without telling the firmware."""
+        for task in (self._lease_renew, self._lease_hold):
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+        self._lease_renew = self._lease_hold = None
+        self._on_lease_lost = None
+        self._run_active = False
+        self._lease_until = 0.0
+
+    async def release(self) -> None:
+        """Give the lease back, if this server holds one, and end the run it
+        was taken for. Never raises: it runs in `finally` blocks, and a lease
+        that could not be released runs out on its own.
+
+        Only a lease still in its term is released. One that has run out is
+        not ours any more — the rig may be someone else's by now, and a
+        release must never be able to touch theirs.
+        """
+        held = self.holds_lease
+        # The deadline stays until the request is out, so it carries the owner.
+        until, self._lease_until = self._lease_until, 0.0
+        self._drop_lease()
+        if not held:
+            return
+        self._lease_until = until
+        try:
+            await self._post("/control/release", {"owner": LEASE_OWNER})
+            self.model.update(control={"owner": None})
+        except EspError as exc:
+            log.warning("could not release the control lease: %s", exc)
+        finally:
+            self._lease_until = 0.0
+
+    async def acquire_run_lease(self, on_lost: Callable[[], None] | None = None) -> None:
+        """Take the lease for a run of this server and keep it renewed until
+        `release`. `EspHeld` when someone else is driving — the run must not
+        start. `on_lost` is called if the lease is taken away mid-run.
+
+        One run at a time, with or without a lease on the firmware: a second
+        run starting while the first is still being set up would leave two
+        renewal tasks behind one handle, and the rig locked for good.
+        """
+        if self._run_active:
+            raise EspError("another run of this server is already using the rig")
+        self._run_active = True          # before the first await: see above
+        try:
+            leased = await self.claim()
+        except BaseException:
+            self._run_active = False
+            raise
+        if leased:
+            self._on_lease_lost = on_lost
+            self._lease_renew = asyncio.create_task(self._renew_lease())
+
+    @contextlib.asynccontextmanager
+    async def run_lease(self, on_lost: Callable[[], None] | None = None) -> AsyncIterator[None]:
+        """Hold the control lease around a run: claimed on entry, renewed
+        while inside, released on the way out — on failure and on cancellation
+        too."""
+        await self.acquire_run_lease(on_lost)
+        try:
+            yield
+        finally:
+            await asyncio.shield(self.release())
+
+    def release_when(self, done: Callable[[], bool]) -> None:
+        """End the run (and release its lease) once `done()` says so — for a
+        run that lives in the firmware (a motor calibration) rather than in a
+        task of this server."""
+        self._lease_hold = asyncio.create_task(self._hold_lease(done, self.run_holds_lease))
+
+    async def _hold_lease(self, done: Callable[[], bool], leased: bool) -> None:
+        try:
+            await asyncio.sleep(_HOLD_GRACE_S)
+            # Until the firmware is done — or, with a lease, until it is lost.
+            while not done() and (self.holds_lease or not leased):
+                await asyncio.sleep(0.5)
+        finally:
+            # However this watch ends, cancelled included, the run flag must
+            # not outlive it: nothing else would ever clear it.
+            self._run_active = False
+        await self.release()
+
+    async def _renew_lease(self) -> None:
+        while True:
+            await asyncio.sleep(_LEASE_RENEW_S)
+            try:
+                if not await self.claim():
+                    return   # the firmware stopped offering a lease (re-flashed)
+            except EspHeld:
+                return       # `_post` already reported the loss
+            except EspError as exc:
+                log.warning("control lease renewal failed: %s", exc)
+                if not self.holds_lease:
+                    self._lease_lost(None)   # ran out unrenewed
+                    return
+
+    def _sync_lease(self, holder: dict[str, Any] | None) -> None:
+        """Square what this proxy believes about the lease with what /state
+        just reported (`model.control`)."""
+        if holder is None:
+            return                       # a firmware without a lease
+        if holder["owner"] is None:
+            # Free. A run re-claims at its next renewal; anything else of
+            # ours (a take-over) is simply over.
+            if not self.run_holds_lease:
+                self._lease_until = 0.0
+        elif holder["mine"]:
+            # Ours — also when this process never claimed it: a lease the
+            # server took before it was restarted is still the server's, and
+            # without taking it up here it would be refused by its own lease
+            # and unable to release it.
+            self._lease_until = time.monotonic() + holder["expires_in_s"]
+        elif self._lease_until:
+            self._lease_lost(holder)     # someone else holds what we thought was ours
+
+    def _lease_lost(self, holder: dict[str, Any] | None) -> None:
+        """The lease this server held is gone: taken over, or run out."""
+        expired = not self.holds_lease   # a take-over that simply ran out
+        in_run = self.run_holds_lease
+        self._lease_until = 0.0
+        callback, self._on_lease_lost = self._on_lease_lost, None
+        if expired and not in_run:
+            return
+        who = (holder or {}).get("label") or (holder or {}).get("owner")
+        msg = (f"control of the rig was taken over by {who}" if who
+               else "the control lease ran out and could not be renewed")
+        if in_run:
+            msg += " — the server's run stops"
+        log.warning(msg)
+        self._emit_log("W", "esp", msg)
+        if callback is not None:
+            callback()
+
     async def spin(self, axis: str, direction: str, step_hz: int) -> dict[str, Any]:
         """Continuous rotation of one axis at a driver step rate (open loop).
         An EL spin is stopped short of the travel by `_guard_el_spin` and when
@@ -845,6 +1290,17 @@ class EspProxy:
         ~500 ms later, so `esp_online` flips false shortly after this
         returns and back to true once the firmware is up again."""
         return await self._post("/reboot", {})
+
+
+def _held(resp: httpx.Response) -> dict[str, Any] | None:
+    """The holder from a firmware 409 `{"status":"held",...}`, else None."""
+    if resp.status_code != 409 or not resp.content:
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and data.get("status") == "held" else None
 
 
 # Process-wide singleton sharing the model singleton.

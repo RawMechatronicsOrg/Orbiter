@@ -2,8 +2,10 @@
 
 The active scan-loop plan lives on `model.motion_plan` (see `models.MotionPlan`).
 `start_scan` reads it and runs the discrete sweep: elevation rings × azimuth
-step. At each ring point the loop runs every checked `action` in order
-(`photo`, `photo_flash`). One stored capture per action.
+step. At each ring point the loop waits for the rig to settle and then runs
+every checked `action` in order — a plain photo, one with the phone torch, one
+under each of the rig's lights, one with the line laser. One stored capture
+per action, each recording the light and laser state it was taken under.
 
 Photo bytes always hit the `captures/` pool immediately; only the lightweight
 manifest.json gets the dirty / save / autosave treatment (UI shows it as
@@ -39,6 +41,8 @@ from geom.transforms import (
     stored_pixel_quat,
 )
 from models import (
+    ACTION_LASER,
+    ACTION_LIGHT,
     Capture,
     CaptureMeta,
     CreateScanReq,
@@ -98,12 +102,18 @@ async def _with_retries(op_name: str, fn: Callable[[], Awaitable[_T]]) -> _T:
         try:
             return await fn()
         except Exception as exc:  # noqa: BLE001 — every failure mode retries
-            if attempt == _OP_ATTEMPTS:
+            # A scan being stopped (Stop, or the rig taken over by another
+            # client) does not try again.
+            if attempt == _OP_ATTEMPTS or _abort.is_set():
                 raise
             delay = _OP_BACKOFF_S[min(attempt - 1, len(_OP_BACKOFF_S) - 1)]
             log.warning("%s failed (attempt %d/%d): %s — retrying in %.0fs",
                         op_name, attempt, _OP_ATTEMPTS, exc, delay)
             await asyncio.sleep(delay)
+            if _abort.is_set():
+                # Stopped during the pause: the next attempt would switch a
+                # light or the laser on again after the operator said stop.
+                raise
     raise AssertionError("unreachable")
 
 
@@ -152,10 +162,15 @@ async def _take(
     planned_el: float | None,
     action: str | None = None,
     shot_id: str | None = None,
+    lit: tuple[str | None, bool | None] | None = None,
 ) -> _Taken:
     """Expose one photo at the current rig pose. On a capture node this
     returns as soon as the frame is exposed — the rig may move on — and the
-    JPEG stays on the phone for `_store`."""
+    JPEG stays on the phone for `_store`.
+
+    `lit` is the `(light, laser)` the photo is taken under when the caller
+    switched them itself; without it the capture records what the rig last
+    reported."""
     geom = _geom_params()
     az_act, el_act = model.az, model.el
     pose = camera_pose_at(az_act, el_act, geom)
@@ -165,11 +180,16 @@ async def _take(
     is_node = await camera_io.is_capture_node()
     preset = get_preset(await camera_io.capture_preset(is_node))
     raw: bytes | None = None
+    # What the rig is lighting the scene with as the photo is exposed: what
+    # the action switched on, or — for a photo that leaves the lights alone —
+    # what the rig last reported.
+    light, laser = lit if lit is not None else (model.light, model.laser)
     if is_node:
         shot_id = shot_id or camera_io.new_shot_id(f"{scan_id}-{index:04d}")
         await camera_io.trigger_shot(shot_id, {
             "scan_id": scan_id, "index": index, "action": action,
             "az_deg": az_act, "el_deg": el_act,
+            "light": light, "laser": laser,
         })
     else:
         shot_id = None
@@ -208,6 +228,8 @@ async def _take(
         planned_el_deg=planned_el,
         camera_preset=preset.name,
         action=action,
+        light=light,
+        laser=laser,
     )
     return _Taken(meta=meta, raw=raw, shot_id=shot_id)
 
@@ -587,21 +609,100 @@ async def _take_with_action(
     action: str,
     shot_id: str,
 ) -> _Taken:
-    """Run one MotionPlanner action: prep hardware (torch), settle, take,
-    tear down. Hardware tear-down runs in `finally` so the rig returns to a
-    clean state even on capture failure."""
+    """Run one MotionPlanner action: prep hardware (phone torch, a rig light,
+    the laser), settle, take, tear down. Hardware tear-down runs in `finally`
+    so the rig returns to a clean state even on capture failure — a light or
+    the laser is never left on by a shot that failed or a scan that was
+    stopped or cancelled.
+
+    `photo` leaves the rig's lights as they are (in a plan that also has lit
+    actions the scan starts from a dark rig — see `_run_discrete`). A lit
+    action switches its LED on (the firmware lights one at a time) and off
+    again afterwards, with the laser off; `photo_laser` switches the lights
+    off, the laser on, and the laser off again afterwards."""
+    from esp_proxy import esp
+
     want_flash = action == "photo_flash"
+    light = ACTION_LIGHT.get(action)
+    want_laser = action == ACTION_LASER
+    features = model.rig_features
+    lit: tuple[str | None, bool | None] | None = None
+    model.update(scan_action=action)
     try:
         if want_flash:
             await camera_io.set_torch(True)
             await asyncio.sleep(_ACTION_SETTLE_S)
-        return await _take(scan_id, index, planned_az, planned_el, action=action, shot_id=shot_id)
+        if light is not None:
+            if model.laser:                  # on although the scan started dark
+                await esp.laser(False)
+            await esp.light(light)
+            lit = (light, False if features.get("laser") else None)
+            await asyncio.sleep(settings.scan_light_settle_s)
+        elif want_laser:
+            if features.get("lights"):
+                await esp.light("off")
+            await esp.laser(True)
+            lit = ("off" if features.get("lights") else None, True)
+            await asyncio.sleep(settings.scan_light_settle_s)
+        return await _take(scan_id, index, planned_az, planned_el, action=action,
+                           shot_id=shot_id, lit=lit)
     finally:
+        model.update(scan_action=None)
         if want_flash:
             try:
                 await camera_io.set_torch(False)
             except Exception:  # noqa: BLE001
                 log.exception("failed to turn torch off after capture")
+        if light is not None or want_laser:
+            # Shielded: this also runs when the scan task itself is cancelled.
+            await asyncio.shield(_rig_outputs_off(light=light is not None, laser=want_laser))
+
+
+async def _rig_outputs_off(*, light: bool, laser: bool) -> None:
+    """Switch the rig's light and/or laser off. Never raises — it runs in
+    `finally` — but tries twice and says so in the UI log when an output could
+    not be switched off, because that output may still be on. (The firmware
+    takes "off" from anyone, with or without the control lease.)"""
+    from esp_proxy import esp
+
+    switches: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
+    if laser:
+        switches.append(("the laser", lambda: esp.laser(False)))
+    if light:
+        switches.append(("the light", lambda: esp.light("off")))
+    for what, switch in switches:
+        for attempt in (1, 2):
+            try:
+                await switch()
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 2:
+                    log.error("could not switch %s off: %s", what, exc)
+                    _ui_log("E", f"could not switch {what} off — "
+                                 f"it may still be ON: {exc}")
+
+
+def _check_rig_can(actions: list[str]) -> None:
+    """Refuse a plan the rig cannot light, before anything moves: a firmware
+    without the lights or the laser would otherwise fail the first pose, and
+    every pose after it."""
+    features = model.rig_features
+    have = list(features.get("lights") or [])
+    missing = sorted({ACTION_LIGHT[a] for a in actions if a in ACTION_LIGHT} - set(have))
+    wants_laser = ACTION_LASER in actions and not features.get("laser")
+    if (missing or wants_laser) and not model.esp_online:
+        raise RuntimeError(
+            "the plan takes photos under the rig's lights or laser, and the rig is "
+            "not connected — what it can light is not known yet")
+    if missing:
+        raise RuntimeError(
+            f"the plan takes photos under the {' and '.join(missing)} light, but the "
+            f"rig reports {'only ' + ', '.join(have) if have else 'no lights'} — "
+            "remove those actions from the plan, or update the rig's firmware")
+    if ACTION_LASER in actions and not features.get("laser"):
+        raise RuntimeError(
+            "the plan takes laser photos, but the rig reports no laser output — "
+            "remove that action from the plan, or update the rig's firmware")
 
 
 def _record_failed_point(
@@ -650,6 +751,14 @@ async def _run_discrete(scan_id: str, plan: DiscretePlan) -> None:
     stores = _StoreQueue(scan_id, captures)
     log.info("discrete scan %s started — %d points × %d actions",
              scan_id, len(path), len(actions))
+    if any(a in ACTION_LIGHT or a == ACTION_LASER for a in actions):
+        # A plan that lights its own photos starts from a dark rig: whatever
+        # light or laser was left on by hand would otherwise be in the first
+        # pose's plain photos and in no later ones (a lit action ends with the
+        # light off), and a laser left on would be in every lit photo.
+        features = model.rig_features
+        await _rig_outputs_off(light=bool(features.get("lights")),
+                               laser=bool(features.get("laser")))
     try:
         await _sweep(scan_id, path, actions, stores)
     finally:
@@ -689,6 +798,11 @@ async def _sweep(
                 ) from exc
             continue
 
+        # Let the arm come to rest before the first photo, and let the pose
+        # stream report where it rested — the capture records the live
+        # encoder angles (see ORBITER_SCAN_MOVE_SETTLE_S in config.py).
+        await asyncio.sleep(settings.scan_move_settle_s)
+
         point_ok = True
         for action in actions:
             if _abort.is_set():
@@ -726,23 +840,37 @@ async def _sweep(
 async def _run_motion_plan(scan_id: str, plan: MotionPlan) -> None:
     """Outer scan-runner: hold the scan lock, run the discrete sweep, ensure a
     final manifest save + hardware idle state on exit."""
-    async with _scan_lock:
-        model.update(scan_running=True)
-        log.info("scan %s started", scan_id)
-        try:
-            await _run_discrete(scan_id, plan.discrete)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("scan %s failed", scan_id)
-            _ui_log("E", f"scan {scan_id} aborted: {exc}")
-        finally:
-            model.update(scan_running=False)
-            # Belt-and-braces: make sure the torch is off when the loop returns.
+    from esp_proxy import esp
+
+    try:
+        async with _scan_lock:
+            model.update(scan_running=True)
+            log.info("scan %s started", scan_id)
             try:
-                await camera_io.set_torch(False)
-            except Exception:  # noqa: BLE001
-                log.debug("torch-off teardown failed", exc_info=True)
-            await save_active_scan()
-            log.info("scan %s finished", scan_id)
+                await _run_discrete(scan_id, plan.discrete)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("scan %s failed", scan_id)
+                _ui_log("E", f"scan {scan_id} aborted: {exc}")
+            finally:
+                model.update(scan_running=False)
+                # Belt-and-braces: make sure the torch is off when the loop returns.
+                try:
+                    await camera_io.set_torch(False)
+                except Exception:  # noqa: BLE001
+                    log.debug("torch-off teardown failed", exc_info=True)
+                # …and the rig's light and laser, if this plan used them (a
+                # plan that did not leaves the operator's lighting alone).
+                used = plan.discrete.actions
+                lit, lasered = any(a in ACTION_LIGHT for a in used), ACTION_LASER in used
+                if lit or lasered:
+                    await asyncio.shield(_rig_outputs_off(light=lit, laser=lasered))
+                model.update(scan_action=None)
+                await save_active_scan()
+                log.info("scan %s finished", scan_id)
+    finally:
+        # The control lease `start_scan` took for this run — given back
+        # however the run ends.
+        await asyncio.shield(esp.release())
 
 
 async def start_scan() -> dict[str, Any]:
@@ -775,13 +903,24 @@ async def start_scan() -> dict[str, Any]:
     )
     if not check:
         raise RuntimeError("discrete plan is empty — check params")
+    _check_rig_can(list(plan.discrete.actions))
 
     await camera_io.require_ready()
 
-    info = await new_active_scan(machine_captured=True)
-    scan_id = info["scan_id"]
+    # The sweep drives the rig for a long time: hold its control lease, and
+    # stop the sweep if another client takes the rig over. Raises EspHeld —
+    # before a scan is opened — when someone else is driving now.
+    from esp_proxy import esp
+
     _abort.clear()
-    _scan_task = asyncio.create_task(_run_motion_plan(scan_id, plan))
+    await esp.acquire_run_lease(on_lost=_abort.set)
+    try:
+        info = await new_active_scan(machine_captured=True)
+        scan_id = info["scan_id"]
+        _scan_task = asyncio.create_task(_run_motion_plan(scan_id, plan))
+    except BaseException:
+        await esp.release()   # no run to give it back later
+        raise
     return {"scan_id": scan_id, "total": info["total"], "mode": plan.mode}
 
 
@@ -796,6 +935,25 @@ def stop_scan() -> dict[str, Any]:
     """Request the running scan to abort at the next iteration."""
     _abort.set()
     return {"stopping": _scan_lock.locked()}
+
+
+async def shutdown(timeout_s: float = 15.0) -> None:
+    """The server is stopping: end a running scan first, while the link to
+    the rig is still open. The scan's own teardown — the light and the laser
+    off, the manifest saved, the control lease released — needs that link;
+    left to the event loop's shutdown it would run after the proxy closed and
+    could leave a light or the laser on."""
+    task = _scan_task
+    if task is None or task.done():
+        return
+    _abort.set()
+    task.cancel()
+    try:
+        await asyncio.wait_for(task, timeout_s)
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        pass
+    except Exception:  # noqa: BLE001 — the run's failure is its own, logged there
+        log.exception("the scan ended with an error during shutdown")
 
 
 async def take_shot() -> dict[str, Any]:

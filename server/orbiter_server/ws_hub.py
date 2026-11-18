@@ -224,6 +224,11 @@ class WsHub:
         except Exception as exc:  # noqa: BLE001 — surface every failure to the client
             log.warning("command %s failed: %s", name, exc)
             payload = {"name": name, "ok": False, "error": str(exc)}
+            # Refused because another client holds the rig's control lease:
+            # say who, so the UI can offer a take-over instead of a bare error.
+            holder = getattr(exc, "holder", None)
+            if isinstance(holder, dict):
+                payload["held"] = holder
         try:
             await self._send(ws, "command_result", payload)
         except Exception:  # noqa: BLE001 — client vanished mid-command
