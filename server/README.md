@@ -93,6 +93,9 @@ docker run --rm -p 8000:8000 \
 | `ORBITER_HOST_MAX_JSON_BYTES` | `1048576` | Largest `session.json` / row the host API takes. |
 | `ORBITER_SCAN_MOVE_SETTLE_S` | `0.8` | Scan loop: pause between a move finishing and the first photo at that point (the geometry calibration's settle time). |
 | `ORBITER_SCAN_LIGHT_SETTLE_S` | `0.4` | Scan loop: pause between switching a rig light or the laser and the photo taken under it. Raise it for a camera on auto exposure. |
+| `ORBITER_SCANLAB_URL` | empty | ScanLab's base URL; with it set, machine scans are sent there while they are recorded ([ScanLab](#scanlab)). Empty = scans stay on this server. |
+| `ORBITER_SCANLAB_TOKEN` | empty | The upload token that ScanLab was given (`SCANLAB_UPLOAD_TOKEN` there). |
+| `ORBITER_SCANLAB_SCAN_MBIT` | `20` | Cap on the sending rate in Mbit/s while the rig scans or calibrates; 0 = none. |
 | `ORBITER_CORS_ORIGINS` | localhost:5173/5174 | Comma-separated allowed origins. |
 | `ORBITER_DEFAULT_CAMERA_PRESET` | `native` | Pixel-rotation preset for new captures. |
 
@@ -104,6 +107,7 @@ docker run --rm -p 8000:8000 \
   scans/
     <scan_id>/
       manifest.json           # the scan document
+      .scanlab.json           # only with ORBITER_SCANLAB_URL: whether the scan is in ScanLab yet
       sfm_priors.json         # written by POST /sfm_priors
       sweep/                  # a scan with sweeps (motion_plan.discrete.sweep): the
                               # capture node's video chunks, sidecars, rig log and
@@ -116,6 +120,42 @@ docker run --rm -p 8000:8000 \
       thumb_tiny.jpg          # in-scene texture tier
       meta.json
 ```
+
+## ScanLab
+
+ScanLab is a store of scans on the local network. With `ORBITER_SCANLAB_URL`
+and `ORBITER_SCANLAB_TOKEN` set (in `server/.env`), every machine scan goes
+there while it is being recorded (`orbiter_server/scanlab_upload.py`): each
+photo, with its `meta.json`, and each sweep file within a few seconds of being
+complete on this server's disk, and `manifest.json` when the scan has ended,
+also when it was stopped. The scan shows up in ScanLab then, with no further
+step. Manual shots are not sent.
+
+- The scan does not wait for it. The files are on this server first and stay
+  here; nothing is deleted after sending.
+- Without ScanLab (switched off, another network, gone mid-scan) the log panel
+  says so once, and the scan is sent when it answers again, also after a
+  restart of this server: `.scanlab.json` in the scan's folder says `sending`
+  until it is there completely, then `done` and the source's id.
+- While the rig scans or calibrates the rate is capped at
+  `ORBITER_SCANLAB_SCAN_MBIT`, because the rig, the phone and this server may
+  share one Wi-Fi. What is left goes at full speed after the scan.
+- A wrong address or token is an error in the log panel, and nothing is sent
+  until the server is restarted with the right one.
+- ScanLab keeps a scan as it was at its end. A photo deleted or a manual shot
+  added to the scan later stays a change on this server only.
+- Sweep files that could not be fetched from the phone, and photos whose files
+  are gone from this server, are missing there too; the scan is sent without
+  them, and the log panel says so.
+- A file over 1 GiB is more than ScanLab takes: a scan with one stays here, and
+  the log panel names the file. A 5 s video chunk of a sweep is about 50 MB.
+
+What ScanLab has to answer, with `Authorization: Bearer <token>`:
+
+| Call | |
+|------|---|
+| `PUT /api/uploads/orbiter_scan/<scan_id>/files/<key>` | One file, with `Content-Length` and its hash in `X-File-Sha256`. Keys: `manifest.json`, `sweep/<name>`, `captures/<capture_id>/original.jpg` and `meta.json`. `422` = arrived damaged, sent again. |
+| `POST /api/uploads/orbiter_scan/<scan_id>/finish` | `{"files": {<key>: <sha256>}, "origin": "<host>:<folder>"}`, the whole scan. Answers `{"missing": [<key>]}`, these are sent and it is asked again, or `{"source": "<id>", "differs": false}`; `differs` is true when the scan was finished before with other files, and stays as it was. |
 
 ## Out of scope
 

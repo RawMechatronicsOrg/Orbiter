@@ -72,6 +72,7 @@ from models import (
 )
 import camera_io
 from orbiter_model import model
+from scanlab_upload import uploads as scanlab
 from scene_graph import effective_arm_radius
 from session_store import _SWEEP_FILE as SWEEP_FILE
 
@@ -1535,6 +1536,7 @@ async def _run_motion_plan(scan_id: str, plan: MotionPlan, film: _Film | None = 
                 await save_active_scan()
                 log.info("scan %s finished", scan_id)
     finally:
+        scanlab.end(scan_id)
         # The control lease `start_scan` took for this run — given back
         # however the run ends.
         await asyncio.shield(esp.release())
@@ -1593,6 +1595,7 @@ async def start_scan() -> dict[str, Any]:
             film = await _Film.open(sweep)
         info = await new_active_scan(machine_captured=True)
         scan_id = info["scan_id"]
+        scanlab.begin(scan_id)
         _scan_task = asyncio.create_task(_run_motion_plan(scan_id, plan, film))
     except BaseException:
         if film is not None:

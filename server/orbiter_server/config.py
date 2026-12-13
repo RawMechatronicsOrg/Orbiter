@@ -54,6 +54,19 @@ class Settings(BaseSettings):
     scan_move_settle_s: float = 0.8
     scan_light_settle_s: float = 0.4
 
+    # ScanLab, the store of scans on the local network (scanlab_upload.py):
+    # its base URL and upload token. With a URL set, every machine scan is sent
+    # there while it is being recorded; empty = scans stay on this server.
+    #
+    # scanlab_scan_mbit caps the rate, in Mbit/s, while the rig scans or
+    # calibrates; 0 = no cap. The rig, the phone and this server may share one
+    # Wi-Fi, where an uncapped copy has knocked the rig off mid-sweep. A server
+    # on a cable can have it higher. What the cap leaves behind goes at full
+    # speed once the scan has ended.
+    scanlab_url: str = ""
+    scanlab_token: str = ""
+    scanlab_scan_mbit: float = 20.0
+
     # Host API (routes/host.py, docs/HOST_API.md): phone sessions uploaded
     # into {storage_dir}/sessions/. These routes take files from the network,
     # so every body is capped and a bearer token can be demanded.

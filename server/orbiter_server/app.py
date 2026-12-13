@@ -37,6 +37,7 @@ from logsetup import install_loop_exception_handler, setup_logging
 from orbiter_model import PERSISTED_FIELDS, model
 from phone_sensor import phone_sensor
 from routes import captures, command, firmware, host, photos, scans, stereo, stream, ws
+from scanlab_upload import uploads as scanlab
 from ws_hub import hub
 
 # Non-blocking queue → data/logs/server.log; uvicorn access log off. See
@@ -67,6 +68,7 @@ async def lifespan(_app: FastAPI):
     scan_task.start_autosave()
     await camera_stream.start()
     await camera_io.monitor.start()   # camera kind + capture-node state for the UI
+    scanlab.start(scan_task._ui_log)  # machine scans to ScanLab, when it is configured
     try:
         yield
     finally:
@@ -76,6 +78,7 @@ async def lifespan(_app: FastAPI):
         await commands.shutdown_calibration()
         await scan_task.shutdown()
         await scan_task.stop_autosave()
+        await scanlab.stop()    # what is not sent yet goes after the next start
         await camera_io.monitor.stop()
         await camera_stream.stop()
         await camera_io.aclose()

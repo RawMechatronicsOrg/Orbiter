@@ -68,6 +68,7 @@ def _manifest_path(scan_id: str) -> Path:
 _replace_lock = threading.Lock()
 #: Windows also refuses the rename while another handle has the target open
 #: (a reader, an antivirus scan, the SMB redirector) — it lets go within ms.
+#: Deleting a file that someone has open is refused the same way (_empty).
 _REPLACE_ATTEMPTS = 5
 _REPLACE_BACKOFF_S = 0.05
 
@@ -196,22 +197,34 @@ def archive_scan(scan_id: str) -> Manifest:
     return manifest
 
 
-def delete_scan(scan_id: str) -> None:
-    """Remove scan manifest folder only; capture files under captures/ are kept."""
-    sdir = _scan_dir(scan_id)
-    if not sdir.exists():
-        raise FileNotFoundError(scan_id)
-    for root, dirs, files in os.walk(sdir, topdown=False):
+def _empty(folder: Path) -> None:
+    """Delete everything in ``folder``, bottom-up. What cannot be deleted
+    stays, without an error: the caller's rmdir of the folder tells."""
+    for root, dirs, files in os.walk(folder, topdown=False):
         for fn in files:
-            try:
-                os.unlink(Path(root) / fn)
-            except OSError:
-                pass
+            for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+                try:
+                    os.unlink(Path(root) / fn)
+                except PermissionError:          # open somewhere: see _REPLACE_ATTEMPTS
+                    if attempt < _REPLACE_ATTEMPTS:
+                        time.sleep(_REPLACE_BACKOFF_S * attempt)
+                        continue
+                except OSError:
+                    pass
+                break
         for dn in dirs:
             try:
                 (Path(root) / dn).rmdir()
             except OSError:
                 pass
+
+
+def delete_scan(scan_id: str) -> None:
+    """Remove scan manifest folder only; capture files under captures/ are kept."""
+    sdir = _scan_dir(scan_id)
+    if not sdir.exists():
+        raise FileNotFoundError(scan_id)
+    _empty(sdir)
     sdir.rmdir()
 
 
@@ -270,18 +283,7 @@ def delete_capture_media(capture_id: str) -> bool:
     cdir = _capture_dir(capture_id)
     if not cdir.exists():
         return False
-    # Walk bottom-up so child files are unlinked before their dir is removed.
-    for root, dirs, files in os.walk(cdir, topdown=False):
-        for fn in files:
-            try:
-                os.unlink(Path(root) / fn)
-            except OSError:
-                pass
-        for dn in dirs:
-            try:
-                (Path(root) / dn).rmdir()
-            except OSError:
-                pass
+    _empty(cdir)
     try:
         cdir.rmdir()
     except OSError:
