@@ -63,6 +63,9 @@ PERSISTED_FIELDS: frozenset[str] = frozenset({
     # Per-axis closed-loop top step rate (Hz) — the UI speed knobs.
     "move_hz_max_az", "move_hz_max_el",
     "show_axes", "scan_preview", "hide_back_facing", "mirror_photo_on_frustum",
+    # The laser plane in the camera frame, solved from a scan's laser stills
+    # (live_cloud.py) and kept for the scans after it.
+    "laser_plane_camera",
 })
 
 
@@ -433,6 +436,15 @@ class ModelState:
     # rotating platform (the live/loaded split).
     loaded_captures: list[dict[str, Any]] = field(default_factory=list)
     loaded_scan_id: str | None = None
+    # The live laser cloud of the active scan (live_cloud.py): how many points
+    # it has, and a counter that moves with every change — the scene builder
+    # reads the points from live_cloud itself. Not persisted.
+    live_cloud_points: int = 0
+    live_cloud_rev: int = 0
+    # {"normal", "d_mm", "inliers", "rms_mm", "calibration", "solved_at"}: the
+    # laser plane in the camera frame, and under which calibration (its
+    # report's `when`) it was solved (persisted).
+    laser_plane_camera: dict[str, Any] | None = None
     # Scan summaries for the browser panel — refreshed on demand
     # (scan_task.publish_scan_list).
     scans: list[dict[str, Any]] = field(default_factory=list)

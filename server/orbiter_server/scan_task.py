@@ -70,7 +70,9 @@ from models import (
     SweepPlan,
     Vec3,
 )
+import calibration
 import camera_io
+from live_cloud import cloud
 from orbiter_model import model
 from scanlab_upload import uploads as scanlab
 from scene_graph import effective_arm_radius
@@ -250,10 +252,16 @@ async def _take(
     return _Taken(meta=meta, raw=raw, shot_id=shot_id)
 
 
-async def _store(scan_id: str, taken: _Taken) -> dict[str, Any]:
+async def _store(
+    scan_id: str,
+    taken: _Taken,
+    on_stored: Callable[[CaptureMeta, bytes], None] | None = None,
+) -> dict[str, Any]:
     """Get a taken photo into the captures pool — pulled off the phone first
     when it is still there — and return the JSON-able Capture dict. The
-    phone's copy is released only once the pool holds it. Safe to retry."""
+    phone's copy is released only once the pool holds it. Safe to retry.
+    `on_stored` gets the photo as the camera delivered it once the pool holds
+    it (again on a retry)."""
     meta, raw = taken.meta, taken.raw
     if raw is None:
         raw, record = await camera_io.fetch_shot(taken.shot_id)
@@ -261,6 +269,8 @@ async def _store(scan_id: str, taken: _Taken) -> dict[str, Any]:
     cap_id, _orig, _thumb, _meta_path, width, height = await asyncio.to_thread(
         storage.save_capture_with_thumb, scan_id, meta, raw,
     )
+    if on_stored is not None:
+        on_stored(meta, raw)
     if taken.shot_id is not None:
         await camera_io.release_shot(taken.shot_id)
     capture = Capture(
@@ -331,11 +341,13 @@ class _StoreQueue:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
     async def _store(self, point: ScanPathPoint, action: str, taken: _Taken) -> None:
+        # A laser still also draws its line into the live cloud.
+        on_stored = _to_live_cloud if action == ACTION_LASER else None
         try:
             async with self._transfer:
                 cap = await _with_retries(
                     f"store {action} @ point {point.index}",
-                    lambda: _store(self._scan_id, taken),
+                    lambda: _store(self._scan_id, taken, on_stored),
                 )
         except Exception as exc:  # noqa: BLE001 — the point fails, the sweep goes on
             stage = f"{action} transfer" + (f" (shot {taken.shot_id} left on the phone)"
@@ -347,6 +359,29 @@ class _StoreQueue:
         model.update(scan_progress=len(self._captures), captures=list(self._captures))
         # Write-through: the capture is durable the moment it exists.
         await _persist_capture_now()
+
+
+def _to_live_cloud(meta: CaptureMeta, raw: bytes) -> None:
+    cloud.offer(meta.index, meta.az_deg, meta.el_deg, raw, meta.planned_el_deg)
+
+
+def _begin_live_cloud(actions: list[str]) -> None:
+    """A scan with laser stills draws them into the live cloud as they are
+    stored — on a calibrated rig: the cloud needs its poses and tile map. The
+    cloud is only a view: whatever goes wrong setting it up leaves the scan
+    without one, never stops the scan."""
+    if ACTION_LASER not in actions:
+        return
+    rig = calibration.rig_model()
+    if rig is None or not model.calib_map or not model.calib_image_size:
+        _ui_log("W", "live cloud: the rig is not calibrated on its tiles — no cloud for this scan")
+        return
+    try:
+        cloud.begin(rig, model.calib_map, tuple(model.calib_image_size), _ui_log)
+    except Exception as exc:  # noqa: BLE001 — see the docstring
+        log.exception("live cloud setup failed")
+        cloud.reset()
+        _ui_log("W", f"live cloud: off for this scan: {exc!r}")
 
 
 # ── path + plan helpers ────────────────────────────────────────────────────
@@ -537,6 +572,7 @@ async def new_active_scan(machine_captured: bool = False) -> dict[str, Any]:
         path = []
         total = 0
     scan_id = await asyncio.to_thread(_create_scan, path, machine_captured)
+    cloud.reset()
     model.update(
         current_scan_id=scan_id,
         machine_captured=machine_captured,
@@ -1389,6 +1425,7 @@ async def _run_discrete(scan_id: str, plan: DiscretePlan, film: _Film | None = N
                 film = await _Film.open(plan.sweep)
             # One big transfer at a time: the sweep files queue with the photos.
             film.begin(scan_id, stores._transfer)
+        _begin_live_cloud(actions)
         await _sweep(scan_id, path, actions, stores, film)
     finally:
         if film is not None:

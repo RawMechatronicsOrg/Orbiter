@@ -192,6 +192,16 @@ def test_a_capture_records_what_lit_it(bench: Bench) -> None:
         Capture.model_validate(c)
 
 
+def test_only_the_laser_still_goes_to_the_live_cloud(
+        bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    offered: list[tuple[int, float, float, bytes]] = []
+    monkeypatch.setattr(scan_task.cloud, "offer", lambda *a: offered.append(a))
+    run(sweep(one_point(ALL_LIT)))
+    # The angles the encoders gave as it was exposed, as its capture records.
+    laser = model.captures[4]
+    assert offered == [(4, laser["az_deg"], laser["el_deg"], b"jpeg", laser["planned_el_deg"])]
+
+
 def test_a_plain_photo_leaves_the_operators_light_alone(bench: Bench) -> None:
     bench.rig.light = "neutral"          # switched on by hand before the scan
     run(sweep(one_point(["photo"])))

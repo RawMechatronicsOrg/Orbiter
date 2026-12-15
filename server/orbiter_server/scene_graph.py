@@ -24,6 +24,7 @@ from geom.pose import GeomParams, camera_pose_at
 from geom.rig import MountTransform
 from geom.rig_model import load_rig, to_three_name
 from geom.scan_path import plan_scan_path
+from live_cloud import cloud, platform_positions
 from geom.transforms import (
     quat_from_unit_vectors,
     quat_mul as _quat_mul,
@@ -466,6 +467,11 @@ def build_scene(model: ModelState) -> list[Node]:
     if model.scan_preview:
         nodes.extend(_scan_preview_nodes(model, math_anchor, subj_centre))
 
+    # ── the live laser cloud of the active scan, on the disc's top — not
+    #    over a saved scan opened for review, as its frustums are not ────────
+    if not model.loaded_captures:
+        nodes.extend(_live_cloud_nodes(disc_local[2] + disc_height / 2.0))
+
     # ── captured frames — show ONE scan at a time. While a saved scan is open
     #    for review (loaded_captures), hide the active recording's frustums so
     #    the two don't overlap ("two scans open"); show only the review. ──────
@@ -695,6 +701,32 @@ def _scan_preview_nodes(
         {"positions": positions, "color": "#a78bfa", "pointSize": 5.0},
         parent="platform_spin",
     )]
+
+
+#: The live cloud's layers as positions, built once per cloud revision: every
+#: model change rebuilds the scene, the cloud changes once a laser still.
+_live_cache: tuple[Any, list[float], list[float]] | None = None
+
+
+def _live_cloud_nodes(top_z: float) -> list[Node]:
+    """The active scan's laser cloud (live_cloud.py) — the object, and the
+    table the scan found under it — set on the drawn platform whose top is at
+    `top_z` in `platform_spin`, so it turns with the table."""
+    global _live_cache
+    rev, above, table = cloud.snapshot()
+    key = (rev, top_z)
+    if _live_cache is None or _live_cache[0] != key:
+        _live_cache = (key, platform_positions(above, top_z), platform_positions(table, top_z))
+    nodes = []
+    for node_id, positions, color, size in (
+        ("live_cloud", _live_cache[1], "#ff6a3d", 1.8),
+        ("live_cloud_table", _live_cache[2], "#8b93a7", 1.4),
+    ):
+        if positions:
+            nodes.append(_node(node_id, "point_cloud",
+                               {"positions": positions, "color": color, "pointSize": size},
+                               parent="platform_spin"))
+    return nodes
 
 
 def diff(prev: dict[str, Node], nodes: list[Node]) -> dict[str, Any]:
