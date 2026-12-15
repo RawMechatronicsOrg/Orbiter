@@ -120,7 +120,7 @@ def _scan(tmp_path, model):
     frames = []
     for k in range(n):
         img = np.full((H, W, 3), 8, np.uint8)
-        cv2.line(img, (0, 150 + k % 3), (W - 1, 160), (20, 20, 230), 3)
+        cv2.line(img, (0, 150 + k % 3), (W - 1, 160), (160, 20, 230), 3)   # pink, as filmed
         vw.write(img)
         frames.append({"ts_ns": ts0 + int(k * 1e9 / fps), "frame_number": k, "exposure_ns": 4_000_000,
                        "iso": 200, "skew_ns": 18_000_000, "duration_ns": int(1e9 / fps), "physical_id": "5"})

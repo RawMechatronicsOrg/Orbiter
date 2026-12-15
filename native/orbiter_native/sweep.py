@@ -33,9 +33,12 @@ model (`markermap.core.RigModel`). So the work is mostly about time:
 **The stripe.** As the 2026-11-16 scans measured it: on light plastic the line
 is up to ~30 px wide (it scatters under the surface), so each column's centre
 is the centroid of everything above half the column's peak in a +-30 px
-window, and a blob wider than that is dropped (`stripe_columns`). The laser
-plane is close to perpendicular to the camera's y axis, so the line runs
-across the columns.
+window, and a blob wider than that is dropped (`stripe_columns`). The line
+stands out as magenta — the smaller of red and blue over green: the phone
+films the saturated laser pink, which a red surface is not, while on any
+surface but a red one "red over the mean of green and blue" finds the same
+line (`STRIPE_METRICS`). The laser plane is close to perpendicular to the
+camera's y axis, so the line runs across the columns.
 
 **The laser plane.** Fixed in the camera frame (the laser rides on the arm
 with the phone). Either given (`--plane`, e.g. a scan's entry in
@@ -508,15 +511,37 @@ def plane_from_file(spec: str) -> Plane:
     return Plane(np.asarray(n, np.float64), float(d), source=spec)
 
 
+#: What makes a pixel the laser's, per `--stripe`. "magenta", the default: the
+#: smaller of red and blue over green — the phone films the saturated laser
+#: pink, and on a red surface that is the only difference: the surface itself
+#: is as red as the line. "red": red over the mean of green and blue, as before
+#: 2026-12-15, when a red multimeter's whole body passed it, so its columns were
+#: dropped as blobs wider than a line and its bright rims were kept as the line
+#: (rig: 3 % of the object's laser points within 2 mm of COLMAP's, 17 % with
+#: "magenta", which matched "red" on the dark 2026-11-19 sweeps).
+STRIPE_METRICS = ("magenta", "red")
+
+
+def stripe_signal(b, g, r, metric: str = "magenta"):
+    """The per-pixel stripe signal of `metric` (numpy or torch arrays)."""
+    if metric == "red":
+        return r - 0.5 * (g + b)
+    if metric == "magenta":
+        lo = np.minimum(r, b) if isinstance(r, np.ndarray) else r.minimum(b)
+        return lo - g
+    raise ValueError(f"unknown stripe metric {metric!r}; one of {STRIPE_METRICS}")
+
+
 def stripe_columns(bgr: np.ndarray, thr: float = 18.0, half: int = 30,
-                   max_spread: float = 12.0) -> np.ndarray:
-    """Sub-pixel centre of the red line in every column that has one:
+                   max_spread: float = 12.0, metric: str = "magenta") -> np.ndarray:
+    """Sub-pixel centre of the laser line in every column that has one:
     (N, 3) of (column, row, peak). The centroid of everything above half the
     column's peak in a +-`half` window; a blob spread wider than `max_spread`,
     or still above half the peak at an edge of the window, is not a line and
-    is dropped."""
+    is dropped. `metric` is the signal the line stands out in
+    (`STRIPE_METRICS`)."""
     b, g, r = (bgr[:, :, i].astype(np.float32) for i in range(3))
-    e = cv2.GaussianBlur(r - 0.5 * (g + b), (0, 0), 1.5)
+    e = cv2.GaussianBlur(stripe_signal(b, g, r, metric), (0, 0), 1.5)
     h, w = e.shape
     row = e.argmax(axis=0)
     peak = e[row, np.arange(w)]
@@ -537,7 +562,8 @@ def stripe_columns(bgr: np.ndarray, thr: float = 18.0, half: int = 30,
                      peak[cols][keep].astype(np.float32)], axis=1)
 
 
-def _stripe_torch(thr: float = 18.0, half: int = 30, max_spread: float = 12.0):
+def _stripe_torch(thr: float = 18.0, half: int = 30, max_spread: float = 12.0,
+                  metric: str = "magenta"):
     """`stripe_columns` on the GPU (torch), same arithmetic; None without a
     CUDA device. The frame goes up once, (N, 3) comes back."""
     try:
@@ -557,7 +583,7 @@ def _stripe_torch(thr: float = 18.0, half: int = 30, max_spread: float = 12.0):
 
     def run(bgr: np.ndarray) -> np.ndarray:
         t = torch.from_numpy(bgr).to(dev, non_blocking=True).float()
-        e = t[:, :, 2] - 0.5 * (t[:, :, 1] + t[:, :, 0])
+        e = stripe_signal(t[:, :, 0], t[:, :, 1], t[:, :, 2], metric)
         e = e[None, None]
         pad = k // 2
         e = torch.nn.functional.conv2d(torch.nn.functional.pad(e, (pad, pad, 0, 0), mode="reflect"),
@@ -997,7 +1023,7 @@ _RING_RGB = np.array([[230, 80, 60], [240, 170, 40], [90, 190, 90], [60, 150, 23
 def process(session_dir: Path, calibration_dir: Path, out_dir: Path, plane_spec: str | None = None,
             frame_step: int = 1, gpu: bool = True, half_s: float = 0.15, log=print,
             stop_correction: bool = True, colmap_ply: Path | None = None,
-            voxel_mm: float = 0.25, near_mm: float = 1.0) -> dict:
+            voxel_mm: float = 0.25, near_mm: float = 1.0, stripe: str = "magenta") -> dict:
     """The whole chain for one sweep (phone session or scan with sweeps):
     the laser cloud, and with `colmap_ply` the cloud merged with COLMAP's for
     Poisson (`sweepmerge`). For a scan, the stops' tile poses correct the
@@ -1015,7 +1041,7 @@ def process(session_dir: Path, calibration_dir: Path, out_dir: Path, plane_spec:
     for i, ep in enumerate(eps):
         log(f"epoch {i}: clock {ep.clock.summary()}, {ep.track.t_us.size} samples, {ep.gaps} gaps")
 
-    obs, notes = observe(sweep, frame_step, gpu, log=log)
+    obs, notes = observe(sweep, frame_step, gpu, stripe_args={"metric": stripe}, log=log)
     log(f"{len(obs.px)} stripe pixels in {len(obs.per_frame)} frames")
     az_all, el_all = machine_angles(obs.phone_ns, eps)
     posed = np.isfinite(az_all) & np.isfinite(el_all)
@@ -1114,7 +1140,7 @@ def process(session_dir: Path, calibration_dir: Path, out_dir: Path, plane_spec:
     summary = {
         "schema": "orbiter.sweep.cloud.v1",
         "session": str(sweep.dir), "calibration": str(calibration_dir),
-        "video_size": list(size), "frame_step": frame_step,
+        "video_size": list(size), "frame_step": frame_step, "stripe": stripe,
         "epochs": [{"clock": ep.clock.summary(), "samples": int(ep.track.t_us.size), "gaps": ep.gaps,
                     "events": len(ep.events)} for ep in eps],
         "video": notes,
@@ -1148,6 +1174,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--plane", help="FILE (normal, d_mm) or FILE:TAG of a laser_self.json; "
                                     "default: solve from the table")
     ap.add_argument("--frame-step", type=int, default=1)
+    ap.add_argument("--stripe", choices=STRIPE_METRICS, default="magenta",
+                    help="the signal the laser line is found in: magenta (default), or red, "
+                         "the signal before 2026-12-15")
     ap.add_argument("--cpu", action="store_true", help="find the stripe on the CPU")
     ap.add_argument("--colmap", type=Path,
                     help="COLMAP fused cloud (map frame, mm, with normals) to merge with for Poisson")
@@ -1166,7 +1195,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         s = process(a.session, a.calibration, a.out, a.plane, a.frame_step, not a.cpu,
-                    stop_correction=not a.no_stop_correction, colmap_ply=a.colmap, voxel_mm=a.voxel)
+                    stop_correction=not a.no_stop_correction, colmap_ply=a.colmap, voxel_mm=a.voxel,
+                    stripe=a.stripe)
     except ValueError as e:
         print(f"refused: {e}", file=sys.stderr)
         return 2

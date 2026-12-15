@@ -96,14 +96,17 @@ def test_track_smooths_the_encoder_staircase():
 
 # ── stripe ──────────────────────────────────────────────────────────────────
 
-def _line_image(h=300, w=400, row0=150.3, slope=0.05, sigma=6.0, amp=200.0):
+def _line_image(h=300, w=400, row0=150.3, slope=0.05, sigma=6.0, amp=200.0,
+                body=(10, 10, 10)):
+    """A laser line as the phone films it — pink: red, and blue at 0.7 of it —
+    over a flat `body` colour (BGR)."""
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
     centre = row0 + slope * (xx - w / 2)
-    red = amp * np.exp(-0.5 * ((yy - centre) / sigma) ** 2)
+    glow = amp * np.exp(-0.5 * ((yy - centre) / sigma) ** 2)
     img = np.zeros((h, w, 3), np.uint8)
-    img[:, :, 2] = np.clip(red + 10, 0, 255).astype(np.uint8)
-    img[:, :, 1] = 10
-    img[:, :, 0] = 10
+    img[:, :, 2] = np.clip(glow + body[2], 0, 255).astype(np.uint8)
+    img[:, :, 1] = body[1]
+    img[:, :, 0] = np.clip(0.7 * glow + body[0], 0, 255).astype(np.uint8)
     return img, centre[0]
 
 
@@ -118,7 +121,18 @@ def test_stripe_columns_subpixel_centre():
 def test_stripe_columns_drops_wide_blobs():
     img = np.full((300, 400, 3), 10, np.uint8)
     img[60:240, :, 2] = 200                                       # a lit wall, not a line
+    img[60:240, :, 0] = 140
     assert len(sw.stripe_columns(img)) == 0
+
+
+def test_stripe_on_a_red_surface():
+    """A red object is as red as the line; the line is still pink on it (rig,
+    2026-12-15: BGR about (70, 43, 180) beside the line, (156, 21, 239) on it)."""
+    img, centre = _line_image(amp=80.0, body=(70, 43, 180))
+    s = sw.stripe_columns(img)
+    assert len(s) > 390
+    assert np.max(np.abs(s[:, 1] - centre[s[:, 0].astype(int)])) < 0.3
+    assert len(sw.stripe_columns(img, metric="red")) == 0     # the whole body passes as red
 
 
 def test_stripe_gpu_matches_cpu():
@@ -363,9 +377,9 @@ def test_command_runs_on_a_session(tmp_path):
         for k in ks:
             img = np.full((H, W, 3), 8, np.uint8)
             if k >= 10:                                         # laser switched on at frame 10
-                cv2.line(img, (0, 150 + k % 3), (W - 1, 160), (20, 20, 230), 3)
+                cv2.line(img, (0, 150 + k % 3), (W - 1, 160), (160, 20, 230), 3)   # pink, as filmed
             elif k < 5:                                         # a red edge under the LED, laser off
-                cv2.line(img, (0, 80), (W - 1, 90), (20, 20, 230), 3)
+                cv2.line(img, (0, 80), (W - 1, 90), (160, 20, 230), 3)
             vw.write(img)
             frames.append({"ts_ns": ts0 + int(k * 1e9 / fps), "frame_number": k, "exposure_ns": 4_000_000,
                            "iso": 200, "skew_ns": 18_000_000, "duration_ns": int(1e9 / fps),
