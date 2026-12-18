@@ -3,10 +3,12 @@
 3D model files for the Orbiter turntable.
 
 This folder holds the **v1 rig**, the first generation, for reference.
-The current mechanics are in [`v3/`](v3/README.md) (alpha): the v2 frame
-and drives with a telescoping arm, a swing arm, a phone and laser head and an
-electronics box, as STL, STEP, a FreeCAD assembly with joints, a GLB and
-renders. The second generation (aluminium tube frame, taper inserts, AS5600
+The current mechanics are in [`v4/`](v4/README.md) (alpha): the v3 machine
+with a new arm, a cross clamp on the orbit arm and a round tube that carries
+the phone clamp and the line laser, as STL, STEP, a FreeCAD assembly with
+joints, a GLB and renders. [`v3/`](v3/README.md) is the same frame, drives and
+electronics box with the previous arm (a telescoping tube, a swing arm and a
+phone and laser head). The second generation (aluminium tube frame, taper inserts, AS5600
 on both axes) is in [`v2/`](v2/README.md), with the assembly GLB
 (`v2/assembly/Orbiter.glb`) that the server and the 3D viewer still read.
 

@@ -1,4 +1,4 @@
-# Orbiter v0.5
+# Orbiter v0.6
 
 A two-axis camera turntable for taking calibrated photo sets of small objects,
 controlled over Wi-Fi from a browser. Think of it as a **bench-top hemisphere
@@ -13,9 +13,30 @@ This README is the consolidated single-page reference. Per-subsystem deep
 dives live in `docs/` and in each subsystem's own `README.md`; treat those as
 authoritative when you need depth.
 
+**New in v0.6** — the v4 mechanics: the v3 machine with a new arm, alpha
+
+- **`cad/v4/` — the two-beam arm** ([`cad/v4/README.md`](cad/v4/README.md)),
+  exported from the Fusion model, version 270. The frame, both drives, the
+  electronics box and the wiring are the v3 ones. The 25 × 25 orbit arm now
+  carries a printed **cross clamp** that slides along it and holds a **D25
+  round tube** across it; on the tube sit two printed split clamps, one with
+  the 12 × 30 line laser on its ball joint in a collet mount, the other with
+  the **phone clamp**, which also tilts ±15° around the tube. The gliding tube,
+  the swing arm and its hinges are gone: 40 printed parts instead of 47.
+- **The FreeCAD assembly follows the arm**: six links, with sliders for the
+  cross clamp on the orbit arm and the laser clamp on the tube, and a
+  cylindrical joint for the phone clamp (along the tube and tilt). STL, STEP,
+  the GLB, renders, screenshots and print directions are made again from
+  version 270.
+- **Still alpha**, for the same reasons as v0.5: the Factory F0.7 board is a
+  draft, the software still models the v2 arm (`cad/v2/assembly/Orbiter.glb`),
+  and the cables are schematic (the laser cable is not drawn on the new arm).
+
+![Orbiter v4](cad/v4/images/hero.jpg)
+
 **New in v0.5** — the v3 mechanics, alpha
 
-- **`cad/v3/` — the third-generation mechanics** ([`cad/v3/README.md`](cad/v3/README.md)),
+- **`cad/v3/` — the third-generation mechanics** ([`cad/v3/README.md`](cad/v3/README.md); its arm is replaced in v0.6),
   exported from the Fusion model, version 250. The v2 drives and frame stay, with
   the cross rail now at 90° to the main rail (a T-shaped base on three feet).
   New on the arm: a **gliding tube** that telescopes out of the orbit arm, a
@@ -128,7 +149,7 @@ Orbiter is a **lab kit**, not a finished product. Expect rough edges; the pieces
 
 | Layer       | What it does                                                                                  |
 |-------------|-----------------------------------------------------------------------------------------------|
-| **CAD**     | v3 (current, alpha): STL, STEP, a FreeCAD assembly with joints, a GLB and renders, in `cad/v3/`. v2: the previous mechanics and the GLB the software reads, in `cad/v2/`. v1: the first rig's printed parts + assembly in `cad/` |
+| **CAD**     | v4 (current, alpha): the v3 machine with the two-beam arm, as STL, STEP, a FreeCAD assembly with joints, a GLB and renders, in `cad/v4/`. v3: the previous arm (gliding tube, swing arm), in `cad/v3/`. v2: the mechanics and the GLB the software reads, in `cad/v2/`. v1: the first rig's printed parts + assembly in `cad/` |
 | **Firmware**| ESP32 sketch that exposes the table as a **generic 2-axis IP actuator** with encoder feedback |
 | **Server**  | FastAPI service that owns scan-session state, drives the actuator, stores photos with poses   |
 | **UI**      | Browser app (Vite + React + react-three-fiber) — live 3D view + photo library on a hemisphere + the stereo rig settings |
@@ -153,7 +174,7 @@ The hardware is whatever was within arm's reach during prototyping: A4988 driver
 
 The minimum-viable path from "I have the parts" to "I have a session of photos":
 
-1. **Print the STLs** in `cad/v3/stl/printed/` ([§8](#8-printable-parts--print-profile)). The software still models the v2 arm; the frame and the drives are the same in v2 and v3.
+1. **Print the STLs** in `cad/v4/stl/printed/` ([§8](#8-printable-parts--print-profile)). The software still models the v2 arm; the frame and the drives are the same in v2, v3 and v4.
 2. **Wire up** the ESP32, drivers, motors, and encoders per [§6](#6-wiring--pin-map).
 3. **Flash the firmware** ([§10.1](#101-build--flash)), set Wi-Fi credentials and the board wiring via `idf.py menuconfig`, note the IP that appears in the boot log.
 4. **Calibrate the encoders** ([§10.3](#103-first-run-encoder-calibration)) — arm horizontal, platform facing forward, then `POST /calibrate {"axis":"el","mode":"current"}` and the same for AZ.
@@ -281,7 +302,7 @@ Photo bytes go to a global **immutable** `captures/` pool. Manifests reference t
 
 ### 5.2 Mechanical + fasteners
 
-The full list with quantities is [`cad/v3/parts.csv`](cad/v3/parts.csv) (v3) and [`cad/v2/parts.csv`](cad/v2/parts.csv) (v2). The table below is the v2 rig, which is also the frame and the drives of v3; the v3 arm and box add the parts listed in [`cad/v3/README.md`](cad/v3/README.md#bought-parts).
+The full list with quantities is [`cad/v4/parts.csv`](cad/v4/parts.csv) (v4), [`cad/v3/parts.csv`](cad/v3/parts.csv) (v3) and [`cad/v2/parts.csv`](cad/v2/parts.csv) (v2). The table below is the v2 rig, which is also the frame and the drives of v3 and v4; the box adds the parts listed in [`cad/v3/README.md`](cad/v3/README.md#bought-parts), and the v4 arm the ones in [`cad/v4/README.md`](cad/v4/README.md#bought-parts).
 
 | Group                    | What                                              | Qty       | Notes                                                                  |
 |--------------------------|---------------------------------------------------|----------:|------------------------------------------------------------------------|
@@ -376,9 +397,9 @@ The firmware does not use these numbers — it closes the loop on the encoders �
 
 ## 8. Printable parts & print profile
 
-The v3 rig has 47 printed files, 61 pieces (three of them are tools), about 1.17 kg of PLA at 100 % infill. The list with colour, quantity, thread, mass and role of each part is in [`cad/v3/README.md`](cad/v3/README.md#printed-parts); STL in `cad/v3/stl/printed/<colour>/`, STEP in `cad/v3/step/printed/<colour>/`, FreeCAD files in `cad/v3/freecad/`. [`cad/v3/print_plan.json`](cad/v3/print_plan.json) has a print direction for every part, picked by slicing the candidates; infill and supports per part are not written down yet. The v2 rig (25 files, 32 pieces, about 830 g) is in [`cad/v2/`](cad/v2/README.md#printed-parts).
+The v4 rig has 40 printed files, 51 pieces (three of them are tools), about 1.33 kg of PLA at 100 % infill. The list with colour, quantity, thread, mass and role of each part is in [`cad/v4/README.md`](cad/v4/README.md#printed-parts); STL in `cad/v4/stl/printed/<colour>/`, STEP in `cad/v4/step/printed/<colour>/`, FreeCAD files in `cad/v4/freecad/`. [`cad/v4/print_plan.json`](cad/v4/print_plan.json) has a print direction for every part, picked by slicing the candidates; infill and supports per part are not written down yet. The v3 rig (47 files, 61 pieces, about 1.17 kg) is in [`cad/v3/`](cad/v3/README.md#printed-parts), the v2 rig (25 files, 32 pieces, about 830 g) in [`cad/v2/`](cad/v2/README.md#printed-parts).
 
-The assembly the software reads is still the v2 one, [`cad/v2/assembly/Orbiter.glb`](cad/v2/assembly) (v3 has its own, [`cad/v3/assembly/Orbiter.glb`](cad/v3/assembly), for viewing until the software follows the v3 arm), exported from the Fusion model's Blender scene by [`cad/v2/export_glb.py`](cad/v2/export_glb.py). For structural changes (arm length, pulley ratio) change the CAD and export the GLB again — the server takes the axes, the platform and the arm from it.
+The assembly the software reads is still the v2 one, [`cad/v2/assembly/Orbiter.glb`](cad/v2/assembly) (v4 has its own, [`cad/v4/assembly/Orbiter.glb`](cad/v4/assembly), for viewing until the software follows the v4 arm), exported from the Fusion model's Blender scene by [`cad/v2/export_glb.py`](cad/v2/export_glb.py). For structural changes (arm length, pulley ratio) change the CAD and export the GLB again — the server takes the axes, the platform and the arm from it.
 
 The first rig (printed frames, 608 bearings, 1:10 belts) stays in [`cad/`](cad/README.md) for reference.
 
@@ -386,7 +407,7 @@ The first rig (printed frames, 608 bearings, 1:10 belts) stays in [`cad/`](cad/R
 
 ## 9. Assembly
 
-There is no step-by-step guide for v2 or v3 yet. This is the order of operations for the frame and the drives, the same in both; the CAD is the source of truth — open `cad/v3/freecad/Orbiter_assembly.FCStd` (with joints: drag the arm and it moves like the machine) or `cad/v3/assembly/Orbiter.glb` to see how the pieces fit, and the section view in [`cad/v2/README.md`](cad/v2/README.md) for the drives. The v3 arm, camera head and electronics box are described in [`cad/v3/README.md`](cad/v3/README.md).
+There is no step-by-step guide for v2, v3 or v4 yet. This is the order of operations for the frame and the drives, the same in all three; the CAD is the source of truth — open `cad/v4/freecad/Orbiter_assembly.FCStd` (with joints: drag the arm and it moves like the machine) or `cad/v4/assembly/Orbiter.glb` to see how the pieces fit, and the section view in [`cad/v2/README.md`](cad/v2/README.md) for the drives. The electronics box is described in [`cad/v3/README.md`](cad/v3/README.md), the v4 arm in [`cad/v4/README.md`](cad/v4/README.md).
 
 1. **Print everything.** Inspect for blobs / strings on the pulley teeth — they cost backlash if you don't clean them up.
 2. **Build the two drives**: two 6008 bearings per housing with the spacers between the rings, the spindle / shaft through them, clamped by the M32×1 nut (the printed AF32 wrench turns it). The output pulley goes on the splines.
@@ -907,7 +928,8 @@ Orbiter/
 ├── docs/                   ← per-subsystem deep dives + license
 │   └── LICENSE             ← CC-BY-4.0 (docs)
 ├── cad/                    ← CAD: the v1 rig (assembly + per-part STLs + screenshots)
-│   ├── v3/                 ← the current mechanics, alpha (STL, STEP, FreeCAD with joints, GLB, renders)
+│   ├── v4/                 ← the current mechanics, alpha: v3 with the two-beam arm (STL, STEP, FreeCAD with joints, GLB, renders)
+│   ├── v3/                 ← the previous arm (gliding tube, swing arm, camera head) and the electronics box
 │   ├── v2/                 ← the previous mechanics and the GLB the software reads
 │   └── LICENSE             ← CERN-OHL-S-2.0 (hardware)
 ├── firmware/               ← ESP-IDF project — the 2-axis IP actuator
@@ -925,7 +947,7 @@ Orbiter/
 | `server/`            | FastAPI app, `ModelState`, scene-graph builder, scan orchestration, COLMAP-priors exporter. |
 | `ui/`                | Single-page React app over the scene-graph WebSocket.                                  |
 | `native/`            | Desktop CV workbench for the binocular pair: `orbiter-native`, `orbiter-rigcheck`, `orbiter-recon`; docs in `native/docs/`. |
-| `cad/`               | `cad/v3/`: the current mechanics (alpha) as STL, STEP, a FreeCAD assembly with joints, a GLB and renders. `cad/v2/`: the previous mechanics and the assembly GLB the server and viewer read. The rest: the v1 rig (`.glb`/`.fbx`/`.obj` assembly, per-part `.stl`, previews). |
+| `cad/`               | `cad/v4/`: the current mechanics (alpha) as STL, STEP, a FreeCAD assembly with joints, a GLB and renders. `cad/v3/`: the same machine with the previous arm. `cad/v2/`: the earlier mechanics and the assembly GLB the server and viewer read. The rest: the v1 rig (`.glb`/`.fbx`/`.obj` assembly, per-part `.stl`, previews). |
 | `docker/`            | `docker-compose.yml` with three services and a `colmap` profile.                       |
 | `colmap/`            | Thin container over `colmap/colmap:latest` + an SfM-priors → COLMAP-text converter.    |
 | `docs/`              | Per-subsystem deep dives (architecture, hardware, firmware, API, assembly, COLMAP).    |
