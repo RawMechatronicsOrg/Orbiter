@@ -52,7 +52,7 @@ export interface Commands {
   zeroEncoder(axis: Axis, mode?: 'current' | 'reset'): void;
   rebootFirmware(): void;
   /** Rig geometry overrides and kinematic offsets (`set_machine_config`). */
-  setMachineConfig(fields: Record<string, number>): void;
+  setMachineConfig(fields: Record<string, number | null>): void;
   /** Update the persisted ChArUco board params. Only the keys present in
    *  `params` are applied server-side. */
   setBoardParams(params: {

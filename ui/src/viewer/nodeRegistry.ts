@@ -357,48 +357,62 @@ const cadPartFactory: NodeFactory = {
   create(props) {
     const root = new THREE.Group();
     const url = props?.url;
-    const partName = props?.part_name;
-    if (typeof url !== 'string' || typeof partName !== 'string') return root;
+    // One subtree (`part_name`) or several (`part_names`) under one frame;
+    // `hide_parts` masks descendants drawn elsewhere (the arm's moving links
+    // under the elevation rotor).
+    const partNames: string[] = Array.isArray(props?.part_names)
+      ? (props.part_names as string[])
+      : typeof props?.part_name === 'string' ? [props.part_name as string] : [];
+    const hideParts: string[] = Array.isArray(props?.hide_parts)
+      ? (props.hide_parts as string[])
+      : [];
+    if (typeof url !== 'string' || partNames.length === 0) return root;
     const scale = typeof props?.scale === 'number' ? props.scale : 1;
     const convertYUp = props?.convert_y_up !== false;
     const pivotOff = (props?.pivot_offset as number[] | undefined) ?? [0, 0, 0];
 
     loadCadCached(url)
       .then((cad) => {
-        const part = cad.getObjectByName(partName);
-        if (!part) {
-          console.warn('cad_part: child not found', partName, 'in', url);
-          return;
-        }
-        // Compute part's world matrix as it would sit inside the static rig:
-        //   rigOuter = rotX(π/2) * scale(s)
-        //   effective = rigOuter * part.matrixWorld(within CAD)
+        // Compute each part's world matrix as it would sit inside the static
+        // rig:  rigOuter = rotX(π/2) * scale(s);
+        //       effective = rigOuter * part.matrixWorld(within CAD)
         cad.updateMatrixWorld(true);
         const rigRot = convertYUp
           ? new THREE.Matrix4().makeRotationX(Math.PI / 2)
           : new THREE.Matrix4();
         const rigScale = new THREE.Matrix4().makeScale(scale, scale, scale);
         const rigOuter = new THREE.Matrix4().multiplyMatrices(rigRot, rigScale);
-        const effective = new THREE.Matrix4().multiplyMatrices(rigOuter, part.matrixWorld);
         // Subtract pivot so the parent frame sits at the part's rotation axis.
         const offsetMat = new THREE.Matrix4().makeTranslation(
           -pivotOff[0], -pivotOff[1], -pivotOff[2],
         );
-        const local = new THREE.Matrix4().multiplyMatrices(offsetMat, effective);
-        const pos = new THREE.Vector3();
-        const quat = new THREE.Quaternion();
-        const scl = new THREE.Vector3();
-        local.decompose(pos, quat, scl);
+        for (const partName of partNames) {
+          const part = cad.getObjectByName(partName);
+          if (!part) {
+            console.warn('cad_part: child not found', partName, 'in', url);
+            continue;
+          }
+          const effective = new THREE.Matrix4().multiplyMatrices(rigOuter, part.matrixWorld);
+          const local = new THREE.Matrix4().multiplyMatrices(offsetMat, effective);
+          const pos = new THREE.Vector3();
+          const quat = new THREE.Quaternion();
+          const scl = new THREE.Vector3();
+          local.decompose(pos, quat, scl);
 
-        // Deep-clone the subtree so the reconciler can dispose it without
-        // wrecking the cached FBX's shared geometries/materials.
-        const clone = deepCloneObject(part);
-        clone.position.copy(pos);
-        clone.quaternion.copy(quat);
-        clone.scale.copy(scl);
-        root.add(clone);
+          // Deep-clone the subtree so the reconciler can dispose it without
+          // wrecking the cached model's shared geometries/materials.
+          const clone = deepCloneObject(part);
+          clone.position.copy(pos);
+          clone.quaternion.copy(quat);
+          clone.scale.copy(scl);
+          for (const name of hideParts) {
+            const obj = clone.getObjectByName(name);
+            if (obj) obj.visible = false;
+          }
+          root.add(clone);
+        }
       })
-      .catch((err) => console.error('cad_part load failed:', url, partName, err));
+      .catch((err) => console.error('cad_part load failed:', url, partNames, err));
     return root;
   },
 };

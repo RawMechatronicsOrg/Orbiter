@@ -28,9 +28,15 @@ authoritative when you need depth.
   cylindrical joint for the phone clamp (along the tube and tilt). STL, STEP,
   the GLB, renders, screenshots and print directions are made again from
   version 270.
+- **The software follows the v4 arm**: the server and the 3D viewer read
+  `cad/v4/assembly/Orbiter.glb` (the server hands it to the viewer), and the
+  camera model is the arm's chain from the export's joints — the cross clamp
+  along the orbit arm, the laser and phone clamps along the tube, the phone's
+  tilt — set in Machine config → Arm, and fitted by a geometry calibration.
+  Not yet run on the rig.
 - **Still alpha**, for the same reasons as v0.5: the Factory F0.7 board is a
-  draft, the software still models the v2 arm (`cad/v2/assembly/Orbiter.glb`),
-  and the cables are schematic (the laser cable is not drawn on the new arm).
+  draft and the cables are schematic (the laser cable is not drawn on the new
+  arm).
 
 ![Orbiter v4](cad/v4/images/hero.jpg)
 
@@ -149,7 +155,7 @@ Orbiter is a **lab kit**, not a finished product. Expect rough edges; the pieces
 
 | Layer       | What it does                                                                                  |
 |-------------|-----------------------------------------------------------------------------------------------|
-| **CAD**     | v4 (current, alpha): the v3 machine with the two-beam arm, as STL, STEP, a FreeCAD assembly with joints, a GLB and renders, in `cad/v4/`. v3: the previous arm (gliding tube, swing arm), in `cad/v3/`. v2: the mechanics and the GLB the software reads, in `cad/v2/`. v1: the first rig's printed parts + assembly in `cad/` |
+| **CAD**     | v4 (current, alpha): the v3 machine with the two-beam arm, as STL, STEP, a FreeCAD assembly with joints, a GLB and renders, in `cad/v4/`. v3: the previous arm (gliding tube, swing arm), in `cad/v3/`. v2: the earlier mechanics, in `cad/v2/`. The software reads the v4 GLB. v1: the first rig's printed parts + assembly in `cad/` |
 | **Firmware**| ESP32 sketch that exposes the table as a **generic 2-axis IP actuator** with encoder feedback |
 | **Server**  | FastAPI service that owns scan-session state, drives the actuator, stores photos with poses   |
 | **UI**      | Browser app (Vite + React + react-three-fiber) — live 3D view + photo library on a hemisphere + the stereo rig settings |
@@ -399,7 +405,7 @@ The firmware does not use these numbers — it closes the loop on the encoders �
 
 The v4 rig has 40 printed files, 51 pieces (three of them are tools), about 1.33 kg of PLA at 100 % infill. The list with colour, quantity, thread, mass and role of each part is in [`cad/v4/README.md`](cad/v4/README.md#printed-parts); STL in `cad/v4/stl/printed/<colour>/`, STEP in `cad/v4/step/printed/<colour>/`, FreeCAD files in `cad/v4/freecad/`. [`cad/v4/print_plan.json`](cad/v4/print_plan.json) has a print direction for every part, picked by slicing the candidates; infill and supports per part are not written down yet. The v3 rig (47 files, 61 pieces, about 1.17 kg) is in [`cad/v3/`](cad/v3/README.md#printed-parts), the v2 rig (25 files, 32 pieces, about 830 g) in [`cad/v2/`](cad/v2/README.md#printed-parts).
 
-The assembly the software reads is still the v2 one, [`cad/v2/assembly/Orbiter.glb`](cad/v2/assembly) (v4 has its own, [`cad/v4/assembly/Orbiter.glb`](cad/v4/assembly), for viewing until the software follows the v4 arm), exported from the Fusion model's Blender scene by [`cad/v2/export_glb.py`](cad/v2/export_glb.py). For structural changes (arm length, pulley ratio) change the CAD and export the GLB again — the server takes the axes, the platform and the arm from it.
+The assembly the software reads is the v4 one, [`cad/v4/assembly/Orbiter.glb`](cad/v4/assembly), exported from the Fusion model's Blender scene by [`cad/v4/export_glb.py`](cad/v4/export_glb.py), with the arm's joints from [`cad/v4/freecad/build_report.json`](cad/v4/freecad/build_report.json). For structural changes (arm length, pulley ratio) change the CAD and export both again — the server takes the axes, the platform, the arm, the phone's lens and the laser from them.
 
 The first rig (printed frames, 608 bearings, 1:10 belts) stays in [`cad/`](cad/README.md) for reference.
 
@@ -947,7 +953,7 @@ Orbiter/
 | `server/`            | FastAPI app, `ModelState`, scene-graph builder, scan orchestration, COLMAP-priors exporter. |
 | `ui/`                | Single-page React app over the scene-graph WebSocket.                                  |
 | `native/`            | Desktop CV workbench for the binocular pair: `orbiter-native`, `orbiter-rigcheck`, `orbiter-recon`; docs in `native/docs/`. |
-| `cad/`               | `cad/v4/`: the current mechanics (alpha) as STL, STEP, a FreeCAD assembly with joints, a GLB and renders. `cad/v3/`: the same machine with the previous arm. `cad/v2/`: the earlier mechanics and the assembly GLB the server and viewer read. The rest: the v1 rig (`.glb`/`.fbx`/`.obj` assembly, per-part `.stl`, previews). |
+| `cad/`               | `cad/v4/`: the current mechanics (alpha) as STL, STEP, a FreeCAD assembly with joints, a GLB and renders. `cad/v3/`: the same machine with the previous arm. `cad/v2/`: the earlier mechanics. The server and viewer read `cad/v4/assembly/Orbiter.glb`. The rest: the v1 rig (`.glb`/`.fbx`/`.obj` assembly, per-part `.stl`, previews). |
 | `docker/`            | `docker-compose.yml` with three services and a `colmap` profile.                       |
 | `colmap/`            | Thin container over `colmap/colmap:latest` + an SfM-priors → COLMAP-text converter.    |
 | `docs/`              | Per-subsystem deep dives (architecture, hardware, firmware, API, assembly, COLMAP).    |

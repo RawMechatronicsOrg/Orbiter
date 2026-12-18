@@ -19,13 +19,14 @@ services:
       - ./data:/data
       # The CAD export is the source of truth for the rig geometry, but the
       # server image ships only orbiter_server/ — rig_model's "repo checkout"
-      # candidate resolves to /cad/v2/assembly/Orbiter.glb inside the container,
-      # which does not exist. Mount it read-only and point at it explicitly
-      # rather than relying on that path arithmetic.
-      - ../cad/v2/assembly:/opt/orbiter/cad:ro
+      # candidate resolves to /cad/v4/assembly/Orbiter.glb inside the container,
+      # which does not exist. Mount the v4 folder read-only and point at the GLB
+      # explicitly: the arm's joints are read from its freecad/build_report.json
+      # (geom/arm.py), so the GLB alone is not enough.
+      - ../cad/v4:/opt/orbiter/cad:ro
     environment:
       ORBITER_STORAGE_DIR: /data
-      ORBITER_RIG_GLB: /opt/orbiter/cad/Orbiter.glb
+      ORBITER_RIG_GLB: /opt/orbiter/cad/assembly/Orbiter.glb
       ESP32_IP: ${ESP32_IP:-}
       CAMERA_URL: ${CAMERA_URL:-}
     restart: unless-stopped

@@ -18,26 +18,23 @@ from typing import Any
 
 import numpy as np
 
-from geom.machine_model import Cylinder, compute_rig
+from geom.arm import ArmModel, ArmSettings, load_arm
+from geom.machine_model import compute_rig
 from config import settings
 from geom.pose import GeomParams, camera_pose_at
-from geom.rig import MountTransform
+from geom.rig import FRAME_CAMERA, MountTransform, build_rig_graph
 from geom.rig_model import load_rig, to_three_name
 from geom.scan_path import plan_scan_path
 from geom.transforms import (
-    quat_from_unit_vectors,
+    matrix_to_quat,
     quat_mul as _quat_mul,
     quat_to_matrix as _quat_to_matrix,
-    roll_about_lens_quat as _roll_about_lens_quat,
 )
 from orbiter_model import ModelState
 
 log = logging.getLogger("orbiter.scene_graph")
 
 Node = dict[str, Any]
-
-# Quaternion for a +Y-native cylinder stood up along +Z (Euler [pi/2, 0, 0]).
-_Q_Y_TO_Z = (math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5))
 
 
 def _node(
@@ -139,15 +136,36 @@ def _mesh(
     )
 
 
-def _geom_params(model: ModelState) -> GeomParams:
-    # The calibrated 6-DOF mount X (when a hand-eye calibration has been
-    # applied) is the source of truth for the camera pose — the manual
-    # arm/offset/pan model is only the pre-calibration fallback.
+_ARM_SETTINGS = ("cross_slide_mm", "laser_slide_mm", "phone_slide_mm", "phone_tilt_deg")
+
+
+def arm_settings(model: ModelState, arm: ArmModel | None = None) -> ArmSettings:
+    """The arm settings of the model (`arm_*` fields, None = the CAD model's
+    value). A stored value outside its joint's range (a GLB with other limits)
+    falls back to the CAD model's settings rather than failing the scene."""
+    arm = arm if arm is not None else load_arm()
+    values = {k: getattr(model, f"arm_{k}", None) for k in _ARM_SETTINGS}
+    try:
+        return arm.settings(**values)
+    except ValueError as exc:
+        log.warning("arm settings ignored: %s", exc)
+        return arm.model_settings
+
+
+def geom_params(model: ModelState) -> GeomParams:
+    """Inputs of every camera pose the server computes (scene, scan preview,
+    capture manifests). The mount X is the calibrated one when a geometry
+    calibration has been applied, else the v4 arm chain's at the arm settings
+    (`geom/arm.py`): the CAD lens of the phone where the clamps put it. The
+    tape-measure fields (arm radius, camera offset, pan) of the v2 arm are no
+    longer used for poses."""
+    extrinsic = MountTransform.from_dict(getattr(model, "calib_extrinsic", None))
+    if extrinsic is None:
+        extrinsic = load_arm().camera_mount(arm_settings(model))
     return GeomParams(
-        extrinsic=MountTransform.from_dict(getattr(model, "calib_extrinsic", None)),
+        extrinsic=extrinsic,
         arm_radius=max(model.arm_radius_mm, 1.0),
         camera_offset=model.camera_offset_mm,
-        # Manual-model tilt stays zeroed (fallback path only).
         camera_tilt=0.0,
         camera_pan=model.camera_pan_deg,
         turntable_axis=getattr(model, "turntable_axis", None),
@@ -159,55 +177,37 @@ def _geom_params(model: ModelState) -> GeomParams:
     )
 
 
-def _cylinder_node(
-    node_id: str, cyl: Cylinder, radius: float, color: str,
-    *, parent: str | None = None,
-) -> Node:
-    return _mesh(
-        node_id,
-        {"kind": "cylinder", "radius": radius, "height": cyl.length, "segments": 16},
-        color,
-        position=cyl.mid,
-        quaternion=cyl.quat,
-        parent=parent,
-    )
-
-
-#: Rig nodes of the v2 GLB (`cad/v2/export_glb.py`). Each rotor empty sits on
+#: Rig nodes of the v4 GLB (`cad/v4/export_glb.py`). Each rotor empty sits on
 #: its axis and parents everything that turns with it, so its subtree is
-#: hidden in the static model and re-drawn under a spinning frame.
+#: hidden in the static model and re-drawn under a spinning frame. The arm's
+#: moving links (`geom/arm.py`) are hidden in the elevation rotor's subtree
+#: and re-drawn under frames that carry the arm settings.
 _AZ_ROTOR = "ORB_ROTOR_base"         # spindle, 112T pulley, platform insert; about world +Z
-_EL_ROTOR = "ORB_ROTOR_elevation"    # shaft, 160T pulley, bar insert, orbit arm; about world +X
+_EL_ROTOR = "ORB_ROTOR_elevation"    # shaft, pulley, bar insert, orbit arm and its arm; about world +X
 _PLATFORM_PART = "BottomBody:1 / BasePlatformInsert Taper:1"   # the 120 mm platform disc
-_ARM_PART = "OrbitArm:1"             # 25x25 tube, along world +Y at el = 0
 
-#: Yaw of the math camera model (deg about world +Z, CCW from above) so the
-#: procedural arm/camera line up with the CAD arm direction. The math arm
-#: direction at az=0 is +X; the CAD arm lives along world +Y - 90 deg CCW
-#: takes math +X onto world +Y. Applied at the `rig_math` anchor (NOT at the
-#: rig parent), so only the procedural camera viz rotates - the static CAD
+#: Yaw of the math camera model (deg about world +Z, CCW from above): math +X
+#: (the arm direction at az = el = 0) lands on world +Y, where the CAD orbit
+#: arm points. Applied at the `rig_math` anchor (NOT at the rig parent), so
+#: only the math-frame nodes (camera, frustum, laser) rotate - the static CAD
 #: bodies and captures stay put.
 _MATH_YAW_CCW_DEG = 90.0
 
-
-def _arm_reach_mm(rig_cad) -> float:
-    """Distance from the elevation axis to the tip of the CAD orbit arm, in the
-    Y-Z plane the arm turns in."""
-    pivot = rig_cad.node_origin(_EL_ROTOR)
-    tip = rig_cad.part_end_centre(_ARM_PART, axis=1, sign=+1)
-    if pivot is None or tip is None:
-        return 0.0
-    return math.hypot(tip[1] - pivot[1], tip[2] - pivot[2])
+#: Length (mm) of the laser fan drawn from the laser, and its half-angle. A
+#: picture only: the real plane comes from a laser calibration.
+_LASER_DRAW_MM = 260.0
+_LASER_DRAW_HALF_DEG = 30.0
 
 
-def effective_arm_radius(model: ModelState, rig_cad=None) -> float:
-    """`model.arm_radius_mm` if positive, else the reach of the CAD arm — so a
-    fresh boot shows the camera as far out as the arm's tip. The manual model
-    keeps the camera in the plane of the azimuth axis, so `cam_stem` bridges
-    the arm's 179 mm side offset until a calibration places it."""
-    if model.arm_radius_mm > 0:
-        return model.arm_radius_mm
-    return _arm_reach_mm(rig_cad if rig_cad is not None else load_rig())
+def _link_frame(motion: np.ndarray, pivot: tuple[float, float, float]):
+    """Local transform of an arm-link frame under `orbit_spin` (which sits at
+    `pivot`), for a link that `motion` moves (world, model pose): with the
+    parts' cad_part offset by the same pivot, world = pivot + R_spin·L(p − pivot)
+    must equal pivot + R_spin·(motion(p) − pivot)."""
+    rot = motion[:3, :3]
+    c = np.asarray(pivot, dtype=float)
+    t = rot @ c + motion[:3, 3] - c
+    return tuple(float(v) for v in t), matrix_to_quat(rot)
 
 
 def build_scene(model: ModelState) -> list[Node]:
@@ -220,10 +220,9 @@ def build_scene(model: ModelState) -> list[Node]:
         |- rig           the machine itself
         |  |- rig_cad        the static GLB
         |  |- platform_spin  rotating subject parts + disc
-        |  |- orbit_spin     rotating arm parts
-        |  |- rig_arm        dynamic stem
-        |  |- rig_camera     camera body
-        |  |- live_frustum   current camera frustum
+        |  |- orbit_spin     elevation rotor: shaft, orbit arm and the
+        |  |                 arm links (arm_cross / arm_laser / arm_phone)
+        |  |- rig_math       math frame: rig_camera, live_frustum, live_laser
         |- capture_layer captures + loaded captures + scan preview
     """
     nodes: list[Node] = []
@@ -244,7 +243,7 @@ def build_scene(model: ModelState) -> list[Node]:
 
     # ── CAD rig — geometry queried from Orbiter.glb (server-side) ─────────
     rig_cad = load_rig()
-    _CAD_URL = "/Orbiter.glb"
+    _CAD_URL = "/config/rig.glb"
     _CAD_SCALE_MM = 1000.0
 
     nodes.append(_node(
@@ -283,65 +282,34 @@ def build_scene(model: ModelState) -> list[Node]:
 
     # ── orbit arm spin (rotation about the elevation axis, world +X) ──────
     # The elevation axis crosses the azimuth axis (both rotor origins have
-    # y = 0 in the v2 GLB), so the AZ-EL intersection is the azimuth axis at
-    # the elevation axis' height.
+    # y = 0 in the GLB), so the AZ-EL intersection is the azimuth axis at the
+    # elevation axis' height. The GLB has the arm at the elevation it was
+    # exported at (`arm.el_model_deg`), so the rotor turns by the difference.
+    arm = load_arm()
+    arm_now = arm_settings(model, arm)
+    geom = geom_params(model)
     orbit_centre = rig_cad.node_origin(_EL_ROTOR) or (0.0, 0.0, 0.0)
     math_anchor = (subj_centre[0], subj_centre[1], orbit_centre[2])
-    arm_tip = rig_cad.part_end_centre(_ARM_PART, axis=1, sign=+1)
 
     el_with_offset = model.el + float(getattr(model, "el_kinematic_offset_deg", 0.0))
     rig = compute_rig(
         el_deg=el_with_offset,
-        arm_radius_mm=effective_arm_radius(model, rig_cad),
-        camera_offset_mm=model.camera_offset_mm,
-        # Tilt is zeroed by design — see _geom_params above.
-        camera_tilt_deg=0.0,
-        camera_pan_deg=model.camera_pan_deg,
-        extrinsic=_geom_params(model).extrinsic,
-        turntable_axis=_geom_params(model).turntable_axis,
-        rocker=_geom_params(model).rocker,
+        arm_radius_mm=geom.arm_radius,
+        camera_offset_mm=geom.camera_offset,
+        camera_tilt_deg=geom.camera_tilt,
+        camera_pan_deg=geom.camera_pan,
+        extrinsic=geom.extrinsic,
+        turntable_axis=geom.turntable_axis,
+        rocker=geom.rocker,
     )
-
-    cam_math = np.asarray(rig.camera_pos, dtype=float)
-    cam_world = np.asarray(math_anchor, dtype=float) + np.array(
-        [-cam_math[1], cam_math[0], cam_math[2]],
-    )
-    cam_yz = (cam_world[1] - orbit_centre[1], cam_world[2] - orbit_centre[2])
-    cam_yz_norm = math.hypot(cam_yz[0], cam_yz[1])
-
-    orbit_spin_theta_deg = float(model.el)
-    stem_start_math: tuple[float, float, float] | None = None
-    if arm_tip is not None and cam_yz_norm > 1e-3:
-        picked = (
-            arm_tip[0] - orbit_centre[0],
-            arm_tip[1] - orbit_centre[1],
-            arm_tip[2] - orbit_centre[2],
-        )
-        a0 = math.atan2(picked[2], picked[1])
-        a1 = math.atan2(cam_yz[1], cam_yz[0])
-        theta = math.degrees(a1 - a0)
-        theta = ((theta + 180.0) % 360.0) - 180.0
-        orbit_spin_theta_deg = theta
-
-        c, s = math.cos(math.radians(theta)), math.sin(math.radians(theta))
-        y_rot = picked[1] * c - picked[2] * s
-        z_rot = picked[1] * s + picked[2] * c
-        tip_world = (
-            orbit_centre[0] + picked[0],
-            orbit_centre[1] + y_rot,
-            orbit_centre[2] + z_rot,
-        )
-        d = (tip_world[0] - math_anchor[0],
-             tip_world[1] - math_anchor[1],
-             tip_world[2] - math_anchor[2])
-        stem_start_math = (d[1], -d[0], d[2])
 
     nodes.append(_node(
         "orbit_spin", "frame", {},
         parent="rig",
         position=orbit_centre,
-        quaternion=_rot_x(orbit_spin_theta_deg),
+        quaternion=_rot_x(el_with_offset - arm.el_model_deg),
     ))
+    link_parts = {link: [to_three_name(n) for n in names] for link, names in arm.links.items()}
     nodes.append(_node(
         f"part_{_slug(_EL_ROTOR)}", "cad_part",
         {
@@ -350,9 +318,27 @@ def build_scene(model: ModelState) -> list[Node]:
             "scale": _CAD_SCALE_MM,
             "convert_y_up": True,
             "pivot_offset": list(orbit_centre),
+            "hide_parts": [n for names in link_parts.values() for n in names],
         },
         parent="orbit_spin",
     ))
+    # The arm's links, each under a frame that moves it from where the model
+    # has it to where the arm settings put it.
+    for link, motion in arm.link_motions(arm_now).items():
+        position, quaternion = _link_frame(motion, orbit_centre)
+        nodes.append(_node(f"arm_{link}", "frame", {}, parent="orbit_spin",
+                           position=position, quaternion=quaternion))
+        nodes.append(_node(
+            f"part_arm_{link}", "cad_part",
+            {
+                "url": _CAD_URL,
+                "part_names": link_parts[link],
+                "scale": _CAD_SCALE_MM,
+                "convert_y_up": True,
+                "pivot_offset": list(orbit_centre),
+            },
+            parent=f"arm_{link}",
+        ))
 
     # ── subject disk — on top of the platform insert ──────────────────────
     insert_top = rig_cad.part_top_centre(_PLATFORM_PART) or (0.0, 0.0, 0.0)
@@ -380,9 +366,9 @@ def build_scene(model: ModelState) -> list[Node]:
         position=disc_local,
     ))
 
-    # `rig_math`: anchor for the procedural camera math (camera body,
-    # frustum, cam_stem). Sits at the AZ-EL axes intersection with a 90 CCW
-    # yaw so math +X (arm direction at az=el=0) lands on world +Y.
+    # `rig_math`: anchor for the camera math (camera, frustum, laser). Sits
+    # at the AZ-EL axes intersection with a 90 CCW yaw so math +X (arm
+    # direction at az=el=0) lands on world +Y.
     nodes.append(_node(
         "rig_math", "frame", {},
         parent="rig",
@@ -390,77 +376,29 @@ def build_scene(model: ModelState) -> list[Node]:
         quaternion=_rot_z(_MATH_YAW_CCW_DEG),
     ))
 
-    # Sub-group so arm visualisations cluster cleanly in the Scene Explorer.
-    nodes.append(_node("rig_arm", "frame", {}, parent="rig_math"))
-
-    try:
-        nodes.extend(_arm_nodes(model, rig, stem_start_math))
-    except Exception:  # noqa: BLE001
-        log.exception("arm rendering failed — continuing without it")
-
-    # Camera body — always rendered (uses the default arm radius when the
-    # operator hasn't set one yet, so the rig isn't invisible from a fresh
-    # boot). All children are local to rig_camera.
+    # The camera: the phone's lens where the arm chain (or the calibration)
+    # puts it. Its quaternion is in the sensor's orientation (the phone's ~90°
+    # portrait roll is part of the mount), so the frustum takes the sensor's
+    # landscape aspect.
     nodes.append(_node(
         "rig_camera", "frame", {},
         parent="rig_math",
         position=rig.camera_pos, quaternion=rig.camera_quat, pickable=True,
     ))
-    nodes.append(_mesh(
-        "rig_cam_box",
-        {"kind": "box", "width": 34.0, "height": 26.0, "depth": 22.0},
-        "#475569",
-        parent="rig_camera", position=(0.0, 0.0, 6.0),
-    ))
-    nodes.append(_mesh(
-        "rig_cam_lens",
-        {"kind": "cylinder", "radiusTop": 8.0, "radiusBottom": 10.0,
-         "height": 14.0, "segments": 24},
-        "#64748b",
-        parent="rig_camera", position=(0.0, 0.0, -6.0), quaternion=_Q_Y_TO_Z,
-    ))
-    nodes.append(_mesh(
-        "rig_cam_ring",
-        {"kind": "torus", "radius": 8.0, "tube": 1.3, "segments": 24},
-        "#e2e8f0",
-        parent="rig_camera", position=(0.0, 0.0, -13.0), quaternion=_Q_Y_TO_Z,
-    ))
-    # Live camera frustum at the current pose, banked about the optical axis by
-    # `phone_roll_deg` — now the TRUE optical-axis roll (atan2 form in
-    # phone_sensor), a small ~stable angle that shows the slight bracket tilt
-    # WITHOUT spinning as EL changes (the old code banked by device-+Y
-    # elevation, which tracked EL). The base is sized to the camera's ACTUAL
-    # frame aspect (portrait phone → tall frustum) to match how frames arrive.
     from camera_stream import stream as _cam_stream
     _frustum_props: dict[str, Any] = {
         "scale": 18.0, "color": "#f97316", "lineWidth": 1.6,
     }
-    _calibrated_quat = _geom_params(model).extrinsic is not None
     _aspect = _cam_stream.frame_aspect()
     if _aspect is not None:
-        # The CALIBRATED camera quaternion already carries the phone's real
-        # ~90° portrait roll (it is part of the solved mount X). The frustum's
-        # local axes therefore live in SENSOR orientation — its aspect must be
-        # the sensor's landscape ratio, or the portrait squeeze is applied
-        # TWICE (frustum showed up rotated 90° vs the camera body). On the
-        # manual fallback path the quat is roll-free and the frame aspect
-        # encodes the portrait orientation as before.
-        if _calibrated_quat and _aspect < 1.0:
-            _aspect = 1.0 / _aspect
-        _frustum_props["aspect"] = _aspect
-    live_quat = rig.camera_quat
-    # Same double-counting logic for the IMU bank: the calibrated X already
-    # contains the bracket's mean roll — banking again would tilt the frustum
-    # off the camera body. Keep the live bank only for the manual model.
-    if (not _calibrated_quat and model.phone_sensor_online
-            and model.phone_roll_deg is not None):
-        live_quat = _quat_mul(live_quat, _roll_about_lens_quat(model.phone_roll_deg))
+        _frustum_props["aspect"] = 1.0 / _aspect if _aspect < 1.0 else _aspect
     nodes.append(_node(
         "live_frustum", "camera_frustum",
         _frustum_props,
         parent="rig_math",
-        position=rig.camera_pos, quaternion=live_quat,
+        position=rig.camera_pos, quaternion=rig.camera_quat,
     ))
+    nodes.extend(_laser_nodes(arm, arm_now, el_with_offset, geom))
 
     # ── scan-path preview (planned camera positions) ──────────────────────
     if model.scan_preview:
@@ -482,38 +420,28 @@ def build_scene(model: ModelState) -> list[Node]:
     return [_node("world", "frame", {}), *nodes]
 
 
-def _arm_nodes(
-    model: ModelState,
-    rig,
-    stem_start_math: tuple[float, float, float] | None = None,
-) -> list[Node]:
-    """Dynamic arm visualisation — single procedural beam (`cam_stem`)
-    from the tip of the CAD orbit arm to the camera optical centre."""
-    out: list[Node] = []
-
-    cam_pos = np.asarray(rig.camera_pos, dtype=float)
-    if stem_start_math is not None:
-        stem_start = np.asarray(stem_start_math, dtype=float)
-    else:
-        stem_start = np.asarray(rig.arm_end, dtype=float)
-
-    stem_vec = cam_pos - stem_start
-    stem_len = float(np.linalg.norm(stem_vec))
-    if stem_len >= 1.0:
-        stem_dir = stem_vec / stem_len
-        cam_stem = Cylinder(
-            mid=tuple(stem_start + stem_vec * 0.5),
-            quat=quat_from_unit_vectors(
-                (0.0, 1.0, 0.0),
-                (float(stem_dir[0]), float(stem_dir[1]), float(stem_dir[2])),
-            ),
-            length=stem_len,
-        )
-        out.append(_cylinder_node(
-            "cam_stem", cam_stem, 2.5, "#cbd5e1", parent="rig_arm",
-        ))
-
-    return out
+def _laser_nodes(arm: ArmModel, arm_now: ArmSettings, el_deg: float,
+                 geom: GeomParams) -> list[Node]:
+    """The line laser at the current elevation, in the math frame: its beam
+    and the edges of its fan, as the CAD has the laser on its ball."""
+    graph = build_rig_graph(0.0, el_deg, arm.laser_mount(arm_now), rocker=geom.rocker)
+    position = graph.position(FRAME_CAMERA)
+    half = math.radians(_LASER_DRAW_HALF_DEG)
+    reach = _LASER_DRAW_MM
+    edge = (0.0, reach * math.sin(half), reach * math.cos(half))
+    points = [
+        [0.0, 0.0, 0.0], [0.0, 0.0, reach],
+        [0.0, 0.0, 0.0], list(edge),
+        [0.0, 0.0, 0.0], [edge[0], -edge[1], edge[2]],
+        list(edge), [edge[0], -edge[1], edge[2]],
+    ]
+    return [
+        _node("live_laser", "frame", {}, parent="rig_math",
+              position=position, quaternion=graph.quat(FRAME_CAMERA)),
+        _node("live_laser_fan", "line_segments",
+              {"points": points, "color": "#ef4444", "transparent": True, "opacity": 0.8},
+              parent="live_laser"),
+    ]
 
 
 #: Distance (units) from a capture frustum's apex to its base along the local
@@ -664,7 +592,7 @@ def _scan_preview_nodes(
     )
     if not path:
         return []
-    geom = _geom_params(model)
+    geom = geom_params(model)
     positions: list[float] = []
     for pt in path:
         pose = camera_pose_at(pt.az_deg, pt.el_deg, geom)

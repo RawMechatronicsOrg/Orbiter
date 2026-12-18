@@ -84,6 +84,7 @@ from scipy.spatial.transform import Rotation
 
 import camera_io
 from esp_proxy import esp
+from geom.arm import load_arm
 from geom.rig import FRAME_EL, FRAME_WORLD, MountTransform, build_rig_graph
 from geom.transforms import homogeneous, matrix_to_rotvec, rotvec_to_matrix
 from orbiter_model import model
@@ -233,6 +234,9 @@ class CalibrationResult:
     # — az/el-correlated patterns here are the fingerprint of whatever
     # structure is STILL unmodelled.
     diagnostics: list[dict[str, float]] | None = None
+    # The v4 arm settings that explain the solved mount X, and what they leave
+    # unexplained (`geom.arm.ArmFit.as_dict`). None without an X or an arm.
+    arm_fit: dict[str, Any] | None = None
 
 
 # ── lazy cv2 import ─────────────────────────────────────────────────────────
@@ -655,6 +659,27 @@ def board_in_world_mean(
     """Azimuth-averaged board centre in the world (platform) frame — thin
     view over `board_world_stats`; see its docstring."""
     return board_world_stats(samples, R_cam_arm, t_cam_arm, turntable_axis).t_ref
+
+
+def fit_arm(extrinsic: MountTransform | None,
+            laser_slide_mm: float | None = None) -> dict[str, Any] | None:
+    """The cross slide, phone slide and phone tilt of the v4 arm that put its
+    CAD camera closest to the solved mount (`geom.arm.ArmModel.fit`), with the
+    residual the CAD chain leaves: the lens position and the optical axis it
+    cannot reach, and the roll about the optical axis it does not fit. The
+    laser slide is not seen by this calibration and is passed through."""
+    if extrinsic is None:
+        return None
+    try:
+        arm = load_arm()
+    except (OSError, ValueError) as exc:
+        log.warning("no arm model to fit the mount to: %s", exc)
+        return None
+    try:
+        return arm.fit(extrinsic, laser_slide_mm=laser_slide_mm).as_dict()
+    except ValueError as exc:      # a stored laser slide outside its range
+        log.warning("arm fit skipped: %s", exc)
+        return None
 
 
 def derive_geometry(R_cam_arm: np.ndarray, t_cam_arm: np.ndarray) -> CalibrationResult:
@@ -1720,6 +1745,16 @@ async def run_calibration(
         result.n_intrinsic_views = len(samples)
     result.turntable_cx_mm = cx
     result.turntable_axis_solved = axis_solved
+    result.arm_fit = fit_arm(result.extrinsic, model.arm_laser_slide_mm)
+    if result.arm_fit is not None:
+        fit = result.arm_fit
+        arm_s = fit["settings"]
+        _ui_log("I", (
+            f"calibration: arm — cross {arm_s['cross_slide_mm']:.1f} mm, "
+            f"phone {arm_s['phone_slide_mm']:.1f} mm, tilt {arm_s['phone_tilt_deg']:.1f}° | "
+            f"CAD leaves {fit['position_mm']:.1f} mm / {fit['axis_deg']:.2f}°"
+            + (f" | at limit: {', '.join(fit['at_limit'])}" if fit["at_limit"] else "")
+        ))
 
     _ui_log("I", (
         f"calibration: DONE — {result.n_views}/{result.n_attempted} views | "
@@ -1769,6 +1804,16 @@ def apply_result(result: CalibrationResult) -> None:
         )
     if result.turntable_axis_solved and result.turntable_cx_mm is not None:
         model.update(turntable_axis=(result.turntable_cx_mm, 0.0))
+    # The arm settings the solved mount implies: they place the CAD arm (and
+    # the laser on it) where the calibrated camera is.
+    model.update(calib_arm_fit=result.arm_fit)
+    if result.arm_fit is not None:
+        arm_s = result.arm_fit["settings"]
+        model.update(
+            arm_cross_slide_mm=arm_s["cross_slide_mm"],
+            arm_phone_slide_mm=arm_s["phone_slide_mm"],
+            arm_phone_tilt_deg=arm_s["phone_tilt_deg"],
+        )
     # Persist the hand-eye X + board-in-world reference so "Test accuracy" can
     # predict the board pose at the live encoder angles after a restart. The
     # rocker (EL-axis correction) is written alongside — and explicitly reset
@@ -1920,4 +1965,5 @@ def result_dict(result: CalibrationResult) -> dict[str, Any]:
         "refine_rms_before_px": result.refine_rms_before_px,
         "refine_rms_after_px":  result.refine_rms_after_px,
         "diagnostics":          result.diagnostics,
+        "arm_fit":              result.arm_fit,
     }

@@ -17,6 +17,9 @@ class Geometry(BaseModel):
     camera_offset_mm: float
     base_height_mm: float
     look_at_xyz_mm: Vec3 = Vec3(x=0, y=0, z=0)
+    # The two-beam arm's settings during the scan (geom/arm.py, Fusion joint
+    # values); None in manifests older than the v4 arm.
+    arm: dict[str, float] | None = None
     frame: str = (
         "right-handed; +Z up (az axis), +X = arm direction at az=0,el=0, "
         "origin at axis intersection"

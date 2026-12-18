@@ -15,9 +15,9 @@ D25 tube across it with the line laser on one clamp and the phone on another.
 > - **The control board is a draft**, as in v3: the Factory F0.7 board in the box (`Electronics Box`) has not been
 >   built or tested. Its 3D model shows the size, the connectors and where the cables leave; do not order it from
 >   these files.
-> - **The software still reads the v2 GLB** (`cad/v2/assembly/Orbiter.glb`). Its camera model is the v2 arm with
->   the camera on the tube; moving it to the v4 arm (phone and laser on the tube) is the next step.
->   `assembly/Orbiter.glb` here has the same rig nodes, for viewing.
+> - **The software reads this GLB** (`assembly/Orbiter.glb`) and the joints in `freecad/build_report.json`: the
+>   server's camera model is the v4 arm (`server/orbiter_server/geom/arm.py`), with the cross clamp, the laser
+>   clamp, the phone clamp and its tilt as settings. It has not been run on the rig yet.
 > - **The wiring is schematic**, and the laser cable is not drawn on the new arm yet.
 
 ## What changed from v3

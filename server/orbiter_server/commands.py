@@ -40,9 +40,29 @@ _RENDER_KEYS = ("show_axes", "scan_preview", "hide_back_facing",
                 "mirror_photo_on_frustum")
 
 
+#: The two-beam arm's settings (geom/arm.py); null puts one back to the CAD
+#: model's value.
+_ARM_KEYS = ("arm_cross_slide_mm", "arm_laser_slide_mm",
+             "arm_phone_slide_mm", "arm_phone_tilt_deg")
+
+
+def _arm_patch(args: dict[str, Any]) -> dict[str, float | None]:
+    from geom.arm import load_arm
+
+    try:
+        patch = {k: (None if args[k] is None else float(args[k])) for k in _ARM_KEYS if k in args}
+        if patch:
+            current = {k: getattr(model, k) for k in _ARM_KEYS}
+            load_arm().settings(**{k[len("arm_"):]: v for k, v in {**current, **patch}.items()})
+    except (OSError, TypeError, ValueError) as exc:
+        raise CommandError(f"set_machine_config: {exc}") from exc
+    return patch
+
+
 async def _cmd_set_machine_config(args: dict[str, Any]) -> dict[str, Any]:
     """Update the rig build parameters (arm/camera/EL/AZ kinematic offsets)."""
-    patch = {k: float(args[k]) for k in _GEOMETRY_KEYS if k in args}
+    patch: dict[str, Any] = {k: float(args[k]) for k in _GEOMETRY_KEYS if k in args}
+    patch.update(_arm_patch(args))
     if not patch:
         raise CommandError("set_machine_config: no geometry fields given")
     model.update(**patch)

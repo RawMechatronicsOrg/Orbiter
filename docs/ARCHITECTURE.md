@@ -82,15 +82,31 @@ measure on your physical machine and enter in the UI. They live in the
 session and get persisted into each scan's `manifest.json` so the data is
 self-contained.
 
-The 3D viewer draws the machine from the v2 CAD,
-[`cad/v2/assembly/Orbiter.glb`](../cad/v2/assembly), which the server loads
-too (`geom/rig_model.py`). Its frame has the azimuth axis on the origin and
+The 3D viewer draws the machine from the v4 CAD,
+[`cad/v4/assembly/Orbiter.glb`](../cad/v4/assembly), which the server loads
+(`geom/rig_model.py`) and hands to the viewer at `/config/rig.glb`. Its frame has the azimuth axis on the origin and
 the machine standing on `z = 0`; the elevation axis runs along its `X` at
 `z = 127.18 mm` and crosses the azimuth axis there. The pose math above is
 anchored at that crossing, turned 90° about `Z` so its `+X` (the arm at
 `az = el = 0`) lands on the CAD arm, which points along `+Y`. The two GLB
 nodes `ORB_ROTOR_base` and `ORB_ROTOR_elevation` carry the pivots; the
-server spins their subtrees with the live angles.
+server spins their subtrees with the live angles. The GLB has the arm raised
+to 26.82° (the elevation it was exported at), so the rotor turns by
+`el − 26.82°`.
+
+The camera model is the v4 arm's chain (`geom/arm.py`): the cross clamp slides
+along the 25 × 25 orbit arm, the D25 tube is rigid in it, the laser clamp slides
+along the tube and the phone clamp slides along it and tilts about it. Axes,
+points and ranges come from the joints in `cad/v4/freecad/build_report.json`,
+the camera from the phone dummy's middle (main) lens in the GLB, the laser from
+its rod lens. The four settings (`arm_cross_slide_mm`, `arm_laser_slide_mm`,
+`arm_phone_slide_mm`, `arm_phone_tilt_deg`, Fusion joint values; unset = as in
+the CAD) give a camera mount `X` and a laser mount in the EL frame, so a pose is
+`Az(az)·El(el)·X` as for a calibrated mount. Before a calibration this `X`
+places the camera; a calibration solves `X` from photos and fits the cross
+clamp, phone clamp and tilt to it, reporting how far the CAD chain is from the
+solved camera. The v2 tape-measure fields below (`arm_radius`,
+`camera_offset`) no longer place the camera.
 
 ## Data model — a scan session
 

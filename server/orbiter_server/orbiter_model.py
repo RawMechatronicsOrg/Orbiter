@@ -31,6 +31,7 @@ log = logging.getLogger("orbiter.model")
 PERSISTED_FIELDS: frozenset[str] = frozenset({
     "arm_radius_mm", "camera_offset_mm", "base_height_mm",
     "camera_tilt_deg", "camera_pan_deg", "turntable_axis",
+    "arm_cross_slide_mm", "arm_laser_slide_mm", "arm_phone_slide_mm", "arm_phone_tilt_deg",
     "el_kinematic_offset_deg", "az_kinematic_offset_deg",
     "camera_preset", "camera_url", "esp_ip", "esp_autodiscover",
     # camera intrinsics + ChArUco board params (used by calibration.py)
@@ -42,7 +43,7 @@ PERSISTED_FIELDS: frozenset[str] = frozenset({
     # mechanics (rig GLB) it was solved on, `calib_encoder_zero` with which
     # encoder zeros.
     "calibrated", "calib_extrinsic", "calib_board_world", "calib_rig_id",
-    "calib_encoder_zero", "calib_motor_cal",
+    "calib_encoder_zero", "calib_motor_cal", "calib_arm_fit",
     # Whether the EL encoder zero has been set (see encoder_init.py).
     "encoder_zero_initialized",
     # EL-axis correction (tilt + transverse offset) from the hand-eye refine.
@@ -62,11 +63,13 @@ PERSISTED_FIELDS: frozenset[str] = frozenset({
 
 
 # What a geometry calibration writes (calibration.apply_result) and so what
-# `reset_calibration` puts back to the defaults. `arm_radius_mm = 0` means
+# `reset_calibration` puts back to the defaults. The arm settings a calibration
+# fits (`arm_*`) are left out on purpose: they are where the clamps physically
+# are, still the best guess for the camera after the solve is dropped. `arm_radius_mm = 0` means
 # "use the CAD arm" (scene_graph.effective_arm_radius).
 CALIBRATION_FIELDS: tuple[str, ...] = (
     "calibrated", "calib_rig_id", "calib_encoder_zero", "calib_motor_cal",
-    "calib_extrinsic", "calib_board_world",
+    "calib_extrinsic", "calib_board_world", "calib_arm_fit",
     "rocker_correction", "az_encoder_correction", "el_encoder_scale",
     "calib_test_msg",
     "arm_radius_mm", "camera_offset_mm", "camera_tilt_deg", "camera_pan_deg",
@@ -191,6 +194,21 @@ class ModelState:
     base_height_mm: float = 45.0
     camera_tilt_deg: float = 0.0
     camera_pan_deg: float = 0.0
+    # The two-beam arm's adjustments (geom/arm.py), in Fusion joint values:
+    # the cross clamp along the orbit arm, the laser and phone clamps along the
+    # tube, the phone's tilt about it. None = as in the CAD model. Set by hand
+    # (set_machine_config) or by a geometry calibration (the cross, phone and
+    # tilt it fits to the solved camera mount; the camera does not see the
+    # laser clamp). Until a calibration they place the camera; after one they
+    # place the CAD arm, and with it the laser.
+    arm_cross_slide_mm: float | None = None
+    arm_laser_slide_mm: float | None = None
+    arm_phone_slide_mm: float | None = None
+    arm_phone_tilt_deg: float | None = None
+    # The arm as the CAD export has it (geom/arm.py): `settings` (the model's
+    # values, what None stands for), `limits` per setting, `el_model_deg`.
+    # Set at startup for the UI; not persisted.
+    arm_model: dict[str, Any] | None = None
     # AZ rotation-axis eccentricity in the platform XY plane (mm) when the
     # turntable axis is not through the object-frame origin. Fed to the
     # calibration hand-eye A matrix and the compute_camera_pose_x 6-DOF path.
@@ -259,6 +277,10 @@ class ModelState:
     # Z_ref, each as {"rvec": [...], "t": [...]}. None until a calibration runs.
     calib_extrinsic: dict[str, Any] | None = None
     calib_board_world: dict[str, Any] | None = None
+    # The arm fit of the last calibration (`calibration.fit_arm`): the arm
+    # settings the solved mount implies and what the CAD chain leaves
+    # unexplained (lens position mm, optical axis deg, roll deg).
+    calib_arm_fit: dict[str, Any] | None = None
     # EL-axis correction solved by the hand-eye refine: the real elevation
     # axis is tilted / offset relative to the ideal Rz·Ry model. Stored as
     # {"rvec": [rx, 0, rz], "t": [px, 0, pz]} and inserted before the EL

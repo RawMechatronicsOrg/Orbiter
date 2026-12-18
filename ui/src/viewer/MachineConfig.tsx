@@ -16,9 +16,9 @@
  *    geometry. Presets (fast / normal / full) trade time for accuracy.
  *  - **Motion speed** — per-axis top step rate (Hz) with the output °/s,
  *    both from the drive facts the server publishes (`model.axes`).
- *  - **Geometry** (arm_radius_mm, camera_offset_mm, camera_tilt_deg,
- *    camera_pan_deg) — solved by the calibration; until then the rig is
- *    drawn from the CAD model.
+ *  - **Arm (v4)** — the two-beam arm's clamp positions and phone tilt
+ *    (ArmSettings): they place the camera until a calibration, which then
+ *    fits them to the solved camera.
  *  - **Connections** — ESP host (with mDNS auto-discovery) and camera URL.
  */
 
@@ -29,6 +29,7 @@ import { axisInfo, calibrationStatus, degPerS, num, type AxisInfo } from './ui';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Card, CardContent, CardTitle } from '../components/ui/card';
+import { ArmSettings } from './ArmSettings';
 import { GeometryStateModal } from './GeometryStateModal';
 import { MotorCalibration } from './MotorCalibration';
 import { CameraConnectionNotes } from './CameraConnection';
@@ -93,13 +94,6 @@ function Collapsible({
     </div>
   );
 }
-
-const ReadOnlyRow = ({ label, value }: { label: string; value: string }) => (
-  <div className="flex items-baseline justify-between gap-3 py-0.5">
-    <span className="text-[12px] text-inkdim">{label}</span>
-    <span className="font-mono text-[13px] text-ink">{value}</span>
-  </div>
-);
 
 /** Labelled numeric field used by the editable ChArUco board block.
  *  Kept as a plain text input (rather than type="number") so an empty /
@@ -289,10 +283,6 @@ export function MachineConfig({ commands }: { commands: Commands }) {
       ? (s.model.calib_test_msg as string)
       : null,
   );
-  const armRadius  = useViewerStore((s) => num(s.model, 'arm_radius_mm', 0));
-  const camOffset  = useViewerStore((s) => num(s.model, 'camera_offset_mm', 80));
-  const camTilt    = useViewerStore((s) => num(s.model, 'camera_tilt_deg', 0));
-  const camPan     = useViewerStore((s) => num(s.model, 'camera_pan_deg', 0));
 
   // Per-axis closed-loop top step rate (Hz) — the speed knobs — and the drive
   // facts (band, steps/°) they are drawn with. Both arrive with the model.
@@ -673,21 +663,10 @@ export function MachineConfig({ commands }: { commands: Commands }) {
         </CardContent>
       </Collapsible>
 
-      {/* ── derived geometry — collapsed (read-only result of Step 4) ── */}
-      <Collapsible title="Geometry (derived)">
+      {/* ── the two-beam arm's settings (geom/arm.py) ── */}
+      <Collapsible title="Arm (v4)">
         <CardContent>
-          <ReadOnlyRow
-            label="arm radius"
-            value={armRadius > 0 ? `${armRadius.toFixed(1)} mm` : 'CAD arm'}
-          />
-          <ReadOnlyRow label="camera offset" value={`${camOffset.toFixed(1)} mm`} />
-          <ReadOnlyRow label="camera tilt"   value={`${camTilt.toFixed(2)}°`} />
-          <ReadOnlyRow label="camera pan"    value={`${camPan.toFixed(2)}°`} />
-          <div className="mt-2 text-[11px] text-inkmute">
-            Solved by the ChArUco hand-eye calibration (Step 4); until then
-            the rig is drawn from the CAD model. Overrides: Advanced →
-            Geometry state.
-          </div>
+          <ArmSettings commands={commands} />
         </CardContent>
       </Collapsible>
 

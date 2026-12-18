@@ -2,9 +2,10 @@
 
 PROJECT RULE: any 3D-geometric query lives here, not on the frontend.
 
-`Orbiter.glb` is the source of truth for the physical assembly: the v2
-mechanics, exported from the Fusion model's Blender scene by
-`cad/v2/export_glb.py` into `cad/v2/assembly/`. Its rig nodes:
+`Orbiter.glb` is the source of truth for the physical assembly: the v4
+mechanics (the v3 machine with the two-beam arm), exported from the Fusion
+model's Blender scene by `cad/v4/export_glb.py` into `cad/v4/assembly/`. The
+arm's joints are read next to it by `geom/arm.py`. Its rig nodes:
 
 - `ORB_ROTOR_base` — origin on the azimuth axis (world Z), parent of
   everything that turns with the platform.
@@ -161,6 +162,27 @@ class RigModel:
         end = world[coord >= coord.max() - depth_mm]
         return tuple(((end.min(axis=0) + end.max(axis=0)) * 0.5).tolist())
 
+    def children(self, name: str) -> list[str]:
+        """Direct children of node `name` in the scene graph."""
+        return list(self._children.get(name, ()))
+
+    def meshes(self, name: str) -> list[tuple[str, np.ndarray, np.ndarray]]:
+        """`(material name, world-mm vertices, faces)` of every mesh
+        descendant of `name`. The exporter merges a part's bodies per
+        material, so the material is how a part's pieces are told apart
+        (the lens glass of the phone dummy, the rod lens of the laser)."""
+        out = []
+        for mesh_node, mesh_world_T in self._mesh_descendants(name):
+            geom_name = self.scene.graph[mesh_node][1]
+            if geom_name is None:
+                continue
+            mesh = self.scene.geometry[geom_name]
+            material = getattr(getattr(mesh.visual, "material", None), "name", None) or ""
+            full = _GLB_TO_WORLD_MM @ mesh_world_T
+            verts = np.asarray(mesh.vertices, dtype=np.float64) @ full[:3, :3].T + full[:3, 3]
+            out.append((material, verts, np.asarray(mesh.faces)))
+        return out
+
     # ── internals ───────────────────────────────────────────────────────
 
     def _world_vertices(self, name: str) -> np.ndarray | None:
@@ -210,7 +232,7 @@ _PKG_DIR = Path(__file__).resolve().parent.parent
 _GLB_CANDIDATES = (
     _PKG_DIR / "assets" / "Orbiter.glb",                       # packaged asset
     _PKG_DIR.parent / "Orbiter.glb",                           # server/ dev copy
-    _PKG_DIR.parent.parent / "cad" / "v2" / "assembly" / "Orbiter.glb",  # repo checkout
+    _PKG_DIR.parent.parent / "cad" / "v4" / "assembly" / "Orbiter.glb",  # repo checkout
 )
 
 

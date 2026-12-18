@@ -29,9 +29,7 @@ from typing import Any, TypeVar
 
 import storage
 from camera_adapter import get_preset
-from config import settings
 from geom.pose import GeomParams, camera_pose_at
-from geom.rig import MountTransform
 from geom.scan_path import plan_scan_path
 from geom.transforms import (
     quat_mul,
@@ -54,7 +52,7 @@ from models import (
 )
 import camera_io
 from orbiter_model import model
-from scene_graph import effective_arm_radius
+from scene_graph import arm_settings, geom_params
 
 log = logging.getLogger("orbiter.scan")
 
@@ -108,24 +106,9 @@ async def _with_retries(op_name: str, fn: Callable[[], Awaitable[_T]]) -> _T:
 
 
 def _geom_params() -> GeomParams:
-    # Calibrated mount X + rocker when available — capture poses (and the
-    # SfM priors built from them) must come from the same calibrated chain
-    # the solver verified, not the manual fallback model.
-    return GeomParams(
-        extrinsic=MountTransform.from_dict(getattr(model, "calib_extrinsic", None)),
-        # 0 = not set: the CAD arm's reach, as the scene draws it.
-        arm_radius=max(effective_arm_radius(model), 1.0),
-        camera_offset=model.camera_offset_mm,
-        # Tilt zeroed — see scene_graph._geom_params for the rationale.
-        camera_tilt=0.0,
-        camera_pan=model.camera_pan_deg,
-        turntable_axis=getattr(model, "turntable_axis", None),
-        rocker=MountTransform.from_dict(getattr(model, "rocker_correction", None)),
-        az_harm=(tuple(model.az_encoder_correction)
-                 if settings.az_harmonic_enabled
-                 and getattr(model, "az_encoder_correction", None) else None),
-        el_scale=getattr(model, "el_encoder_scale", None),
-    )
+    # The calibrated mount X + rocker when available, else the v4 arm chain:
+    # the same inputs the scene draws the live camera with.
+    return geom_params(model)
 
 
 def _vec3(t: tuple[float, float, float]) -> Vec3:
@@ -359,6 +342,7 @@ def _create_scan(path: list[ScanPathPoint], machine_captured: bool = False) -> s
             arm_radius_mm=model.arm_radius_mm,
             camera_offset_mm=model.camera_offset_mm,
             base_height_mm=model.base_height_mm,
+            arm=arm_settings(model).as_dict(),
         ),
         encoder_zero=EncoderZero(
             az_zero_raw_deg=float(enc.get("az_zero_raw_deg", 0.0)),
