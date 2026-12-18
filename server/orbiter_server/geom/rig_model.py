@@ -226,28 +226,19 @@ class RigModel:
 
 # ── module-level cache ──────────────────────────────────────────────────
 
-# Candidate locations for the CAD export, first hit wins. Override with the
-# `ORBITER_RIG_GLB` env var when running against a different export.
+# The CAD export in the repo checkout. Override with the `ORBITER_RIG_GLB` env
+# var when running against a different export (the docker image does). Only
+# this one place is searched: the server needs the arm data exported beside the
+# GLB (`geom/arm.py`), and a loose copy elsewhere (an old `server/Orbiter.glb`
+# of the v2 rig) would win over it and stop the server at start.
 _PKG_DIR = Path(__file__).resolve().parent.parent
-_GLB_CANDIDATES = (
-    _PKG_DIR / "assets" / "Orbiter.glb",                       # packaged asset
-    _PKG_DIR.parent / "Orbiter.glb",                           # server/ dev copy
-    _PKG_DIR.parent.parent / "cad" / "v4" / "assembly" / "Orbiter.glb",  # repo checkout
-)
-
-
-def _default_glb() -> Path:
-    for p in _GLB_CANDIDATES:
-        if p.is_file():
-            return p
-    # Report the canonical location in the error — it exists in any checkout.
-    return _GLB_CANDIDATES[-1]
+_REPO_GLB = _PKG_DIR.parent.parent / "cad" / "v4" / "assembly" / "Orbiter.glb"
 
 
 def rig_glb_path() -> Path:
-    """The rig GLB this server uses: `ORBITER_RIG_GLB`, else the first
-    candidate that exists."""
-    return Path(os.environ.get("ORBITER_RIG_GLB") or _default_glb()).resolve()
+    """The rig GLB this server uses: `ORBITER_RIG_GLB`, else the repo's
+    `cad/v4/assembly/Orbiter.glb`."""
+    return Path(os.environ.get("ORBITER_RIG_GLB") or _REPO_GLB).resolve()
 
 
 @lru_cache(maxsize=2)

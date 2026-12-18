@@ -25,6 +25,9 @@ interface ArmFit {
   axis_deg: number;
   roll_deg: number;
   at_limit: string[];
+  /** Absent in fits stored before the quality gate. */
+  applied?: boolean;
+  problems?: string[];
 }
 
 const ROWS: ReadonlyArray<readonly [string, string, string]> = [
@@ -151,15 +154,23 @@ export function ArmSettings({ commands }: { commands: Commands }) {
           <span className="font-mono text-ink">{fit.position_mm.toFixed(1)} mm</span> and{' '}
           <span className="font-mono text-ink">{fit.axis_deg.toFixed(2)}°</span> (roll about the
           lens {fit.roll_deg.toFixed(1)}°, not fitted).
-          {fit.at_limit.length > 0 && (
-            <span className="text-amber-300"> At a joint limit: {fit.at_limit.join(', ')}.</span>
+          {fit.applied === false ? (
+            <span className="text-amber-300">
+              {' '}
+              Not written to the arm settings: {(fit.problems ?? []).join('; ')}.
+            </span>
+          ) : (
+            fit.at_limit.length > 0 && (
+              <span className="text-amber-300"> At a joint limit: {fit.at_limit.join(', ')}.</span>
+            )
           )}
         </div>
       )}
       <div className="mt-2 text-[11px] text-inkmute">
-        Fusion joint values; empty = as in the CAD model. Before a calibration
-        they place the camera; a calibration fits the cross clamp, phone clamp
-        and tilt to the solved camera (the laser clamp stays as set).
+        Fusion joint values; empty = as in the CAD model. They place the laser,
+        and the camera until a calibration solved on this rig does; that
+        calibration fits the cross clamp, phone clamp and tilt to the solved
+        camera when the CAD arm explains it (the laser clamp stays as set).
       </div>
     </div>
   );

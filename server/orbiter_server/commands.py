@@ -47,13 +47,29 @@ _ARM_KEYS = ("arm_cross_slide_mm", "arm_laser_slide_mm",
 
 
 def _arm_patch(args: dict[str, Any]) -> dict[str, float | None]:
+    """The `arm_*` values of a set_machine_config call, checked against the
+    joint ranges (None resets one to the CAD model's value). Only the given
+    keys are checked; a stored value that no longer fits its range (saved
+    against other limits) is reset in the same patch rather than blocking the
+    edit. The result must leave the two tube clamps apart."""
     from geom.arm import load_arm
 
     try:
         patch = {k: (None if args[k] is None else float(args[k])) for k in _ARM_KEYS if k in args}
-        if patch:
-            current = {k: getattr(model, k) for k in _ARM_KEYS}
-            load_arm().settings(**{k[len("arm_"):]: v for k, v in {**current, **patch}.items()})
+        if not patch:
+            return patch
+        arm = load_arm()
+        arm.settings(**{k[len("arm_"):]: v for k, v in patch.items()})
+        stored = {k[len("arm_"):]: getattr(model, k) for k in _ARM_KEYS if k not in patch}
+        _, stale = arm.settings_lenient(**stored)
+        patch.update({f"arm_{k}": None for k in stale})
+        merged = arm.settings(**{k[len("arm_"):]: getattr(model, k) for k in _ARM_KEYS
+                                 if k not in patch},
+                              **{k[len("arm_"):]: v for k, v in patch.items()})
+        gap = arm.clamp_gap_mm(merged)
+        if gap < 0:
+            raise ValueError(f"the laser clamp and the phone clamp would overlap on the "
+                             f"tube by {-gap:.1f} mm")
     except (OSError, TypeError, ValueError) as exc:
         raise CommandError(f"set_machine_config: {exc}") from exc
     return patch

@@ -218,26 +218,6 @@ export function GeometryStateModal({
             </div>
           </Section>
 
-          {/* ── overrides of the CAD-derived geometry ── */}
-          <Section
-            title="Geometry overrides"
-            hint="Over the rig GLB; a calibration writes these"
-          >
-            <Field
-              label="arm_radius_mm"
-              value={num('arm_radius_mm')}
-              onCommit={(v) => commands.setMachineConfig({ arm_radius_mm: v })}
-              step="1"
-              hint="0 = the CAD arm's reach"
-            />
-            <Field
-              label="camera_offset_mm"
-              value={num('camera_offset_mm')}
-              onCommit={(v) => commands.setMachineConfig({ camera_offset_mm: v })}
-              step="1"
-            />
-          </Section>
-
           {/* ── kinematic offsets ── */}
           <Section
             title="Kinematic offsets"

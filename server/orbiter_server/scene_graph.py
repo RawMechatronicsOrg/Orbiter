@@ -141,25 +141,35 @@ _ARM_SETTINGS = ("cross_slide_mm", "laser_slide_mm", "phone_slide_mm", "phone_ti
 
 def arm_settings(model: ModelState, arm: ArmModel | None = None) -> ArmSettings:
     """The arm settings of the model (`arm_*` fields, None = the CAD model's
-    value). A stored value outside its joint's range (a GLB with other limits)
-    falls back to the CAD model's settings rather than failing the scene."""
+    value). A stored value outside its joint's range (saved against a GLB
+    with other limits) is dropped alone, to the CAD model's value, rather
+    than failing the scene."""
     arm = arm if arm is not None else load_arm()
     values = {k: getattr(model, f"arm_{k}", None) for k in _ARM_SETTINGS}
-    try:
-        return arm.settings(**values)
-    except ValueError as exc:
-        log.warning("arm settings ignored: %s", exc)
-        return arm.model_settings
+    settings, dropped = arm.settings_lenient(**values)
+    if dropped:
+        log.warning("arm settings out of range, the CAD model's used: %s", ", ".join(dropped))
+    return settings
+
+
+def calibration_applies(model: ModelState) -> bool:
+    """Whether the stored geometry calibration was solved on the mechanics
+    this server models (`calib_rig_id == rig_id`). One solved on another rig
+    GLB (a v2 calibration on the v4 arm) describes a camera mount and EL-axis
+    corrections of other mechanics, so no pose may use it."""
+    return bool(model.calib_rig_id) and model.calib_rig_id == model.rig_id
 
 
 def geom_params(model: ModelState) -> GeomParams:
     """Inputs of every camera pose the server computes (scene, scan preview,
-    capture manifests). The mount X is the calibrated one when a geometry
-    calibration has been applied, else the v4 arm chain's at the arm settings
-    (`geom/arm.py`): the CAD lens of the phone where the clamps put it. The
-    tape-measure fields (arm radius, camera offset, pan) of the v2 arm are no
-    longer used for poses."""
-    extrinsic = MountTransform.from_dict(getattr(model, "calib_extrinsic", None))
+    capture manifests). The mount X and the encoder/EL-axis corrections are
+    the calibrated ones when a geometry calibration solved on this rig has
+    been applied; otherwise X is the v4 arm chain's at the arm settings
+    (`geom/arm.py`): the CAD lens of the phone where the clamps put it, with
+    no corrections. The tape-measure fields (arm radius, camera offset, pan)
+    of the v2 arm are no longer used for poses."""
+    calib = calibration_applies(model)
+    extrinsic = MountTransform.from_dict(model.calib_extrinsic) if calib else None
     if extrinsic is None:
         extrinsic = load_arm().camera_mount(arm_settings(model))
     return GeomParams(
@@ -169,11 +179,11 @@ def geom_params(model: ModelState) -> GeomParams:
         camera_tilt=0.0,
         camera_pan=model.camera_pan_deg,
         turntable_axis=getattr(model, "turntable_axis", None),
-        rocker=MountTransform.from_dict(getattr(model, "rocker_correction", None)),
+        rocker=MountTransform.from_dict(model.rocker_correction) if calib else None,
         az_harm=(tuple(model.az_encoder_correction)
-                 if settings.az_harmonic_enabled
-                 and getattr(model, "az_encoder_correction", None) else None),
-        el_scale=getattr(model, "el_encoder_scale", None),
+                 if calib and settings.az_harmonic_enabled
+                 and model.az_encoder_correction else None),
+        el_scale=model.el_encoder_scale if calib else None,
     )
 
 

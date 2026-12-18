@@ -57,9 +57,8 @@ dist/
 colmap/masks/models/
 
 # ── Server-local dev artifacts ───────────────────────────────────────────
-# rig_model.py resolves the rig GLB from cad/v2/assembly/Orbiter.glb (canonical)
-# with server/Orbiter.glb as an optional local override — never commit the
-# copy.
+# rig_model.py reads cad/v4/assembly/Orbiter.glb (or ORBITER_RIG_GLB) and no
+# longer looks at server/Orbiter.glb; an old local copy there stays ignored.
 server/Orbiter.glb
 # Scan-session storage (manifests, captures, persisted ModelState).
 server/data/

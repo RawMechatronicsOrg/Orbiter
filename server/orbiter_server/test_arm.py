@@ -308,3 +308,134 @@ def test_set_machine_config_checks_the_arm_ranges(arm, tmp_path, monkeypatch) ->
         assert model.arm_phone_tilt_deg is None
     finally:
         model.update(arm_phone_tilt_deg=saved)
+
+
+def test_a_bad_arm_fit_is_not_written(arm, tmp_path, monkeypatch) -> None:
+    """A mount the CAD arm cannot explain (here 20 mm off the chain's lens)
+    is kept for display, but the arm settings stay as they were."""
+    import calibration
+    from config import settings as cfg
+    from orbiter_model import model
+
+    monkeypatch.setattr(cfg, "storage_dir", tmp_path)
+    monkeypatch.setattr(calibration, "load_arm", lambda: arm)
+    good = arm.camera_mount(arm.settings(cross_slide_mm=30.0))
+    off = MountTransform(t=tuple(np.asarray(good.t) + (0.0, 0.0, 20.0)), rvec=good.rvec)
+    fit = calibration.fit_arm(off)
+    assert not fit["applied"]
+    assert any("lens" in p for p in fit["problems"])
+
+    result = calibration.CalibrationResult(
+        arm_radius_mm=0.0, camera_offset_mm=0.0, camera_tilt_deg=0.0, camera_pan_deg=0.0,
+        n_views=1, n_attempted=1, rms_translation_mm=None, rms_rotation_deg=None,
+        extrinsic=off, board_world=MountTransform(t=(0.0, 0.0, 0.0), rvec=(0.0, 0.0, 0.0)),
+        arm_fit=fit,
+    )
+    saved = {k: getattr(model, k) for k in (
+        "arm_cross_slide_mm", "arm_phone_slide_mm", "arm_phone_tilt_deg", "calib_arm_fit")}
+    try:
+        model.update(arm_cross_slide_mm=None, arm_phone_slide_mm=-200.0, arm_phone_tilt_deg=None)
+        calibration.apply_result(result)
+        assert model.calib_arm_fit == fit
+        assert model.arm_cross_slide_mm is None
+        assert model.arm_phone_slide_mm == -200.0
+    finally:
+        model.reset_calibration()
+        model.update(**saved)
+
+
+def test_the_tube_clamps_must_stay_apart(arm) -> None:
+    """The laser and phone clamps share the tube: at the model pose they are
+    ~100 mm apart; slid onto each other they overlap; slid past each other
+    (the clamps taken off and put back the other way round) they are apart."""
+    assert arm.clamp_gap_mm(arm.model_settings) == pytest.approx(99.8, abs=0.5)
+    m = arm.model_settings
+    touching = arm.settings(laser_slide_mm=m.laser_slide_mm - 99.8)
+    assert arm.clamp_gap_mm(touching) == pytest.approx(0.0, abs=0.5)
+    onto = arm.settings(laser_slide_mm=m.laser_slide_mm - 135.8)   # one on the other
+    assert arm.clamp_gap_mm(onto) == pytest.approx(-36.0, abs=0.5)
+    past = arm.settings(laser_slide_mm=m.laser_slide_mm - 234.0)
+    assert arm.clamp_gap_mm(past) == pytest.approx(62.2, abs=0.5)
+
+
+def test_set_machine_config_refuses_overlapping_clamps(arm, tmp_path, monkeypatch) -> None:
+    import asyncio
+
+    import commands
+    from config import settings as cfg
+    from orbiter_model import model
+
+    monkeypatch.setattr(cfg, "storage_dir", tmp_path)
+    monkeypatch.setattr("geom.arm.load_arm", lambda: arm)
+    saved = {k: getattr(model, k) for k in commands._ARM_KEYS}
+    try:
+        model.update(arm_laser_slide_mm=None, arm_phone_slide_mm=None)
+        with pytest.raises(commands.CommandError, match="overlap"):
+            asyncio.run(commands._cmd_set_machine_config(
+                {"arm_laser_slide_mm": arm.model_settings.laser_slide_mm - 100.0}))
+        assert model.arm_laser_slide_mm is None
+    finally:
+        model.update(**saved)
+
+
+def test_a_stale_stored_arm_value_is_dropped_alone(arm, tmp_path, monkeypatch) -> None:
+    """A stored value outside its range (saved against other limits) falls
+    back to the CAD value on its own, and does not block edits of the others:
+    the edit resets it."""
+    import asyncio
+
+    import commands
+    import scene_graph
+    from config import settings as cfg
+    from orbiter_model import model
+
+    monkeypatch.setattr(cfg, "storage_dir", tmp_path)
+    monkeypatch.setattr("geom.arm.load_arm", lambda: arm)
+    saved = {k: getattr(model, k) for k in commands._ARM_KEYS}
+    try:
+        model.update(arm_cross_slide_mm=500.0, arm_phone_tilt_deg=5.0)
+        s = scene_graph.arm_settings(model, arm)
+        assert s.cross_slide_mm == arm.model_settings.cross_slide_mm
+        assert s.phone_tilt_deg == 5.0
+        asyncio.run(commands._cmd_set_machine_config({"arm_phone_tilt_deg": 6.0}))
+        assert model.arm_phone_tilt_deg == 6.0
+        assert model.arm_cross_slide_mm is None
+    finally:
+        model.update(**saved)
+
+
+def test_a_calibration_of_other_mechanics_places_no_camera(arm, monkeypatch) -> None:
+    """A stored calibration solved on another rig GLB (a v2 one on the v4
+    arm) is ignored for poses: the camera comes from the arm chain, with no
+    rocker or encoder corrections. One solved on this rig is used."""
+    import scene_graph
+    from orbiter_model import ModelState
+
+    monkeypatch.setattr(scene_graph, "load_arm", lambda: arm)
+    stored = dict(
+        calibrated=True,
+        calib_extrinsic={"rvec": [0.1, 0.0, 0.0], "t": [1.0, 2.0, 3.0]},
+        rocker_correction={"rvec": [0.01, 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
+        az_encoder_correction=[0.1, 0.2],
+        el_encoder_scale=1.01,
+        arm_phone_tilt_deg=5.0,
+    )
+    other = ModelState(**stored, calib_rig_id="v2rig", rig_id="v4rig")
+    geom = scene_graph.geom_params(other)
+    chain = arm.camera_mount(arm.settings(phone_tilt_deg=5.0))
+    assert np.allclose(geom.extrinsic.t, chain.t) and np.allclose(geom.extrinsic.rvec, chain.rvec)
+    assert geom.rocker is None and geom.az_harm is None and geom.el_scale is None
+
+    same = ModelState(**stored, calib_rig_id="v4rig", rig_id="v4rig")
+    geom = scene_graph.geom_params(same)
+    assert geom.extrinsic.t == (1.0, 2.0, 3.0)
+    assert geom.rocker is not None and geom.el_scale == 1.01
+
+
+def test_the_server_reads_only_the_v4_export(monkeypatch) -> None:
+    """Without `ORBITER_RIG_GLB` the server reads the repo's v4 GLB, never a
+    loose `server/Orbiter.glb` (an old v2 copy there would stop it at start)."""
+    from geom.rig_model import rig_glb_path
+
+    monkeypatch.delenv("ORBITER_RIG_GLB", raising=False)
+    assert rig_glb_path() == GLB.resolve()

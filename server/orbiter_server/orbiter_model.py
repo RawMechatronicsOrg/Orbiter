@@ -65,8 +65,10 @@ PERSISTED_FIELDS: frozenset[str] = frozenset({
 # What a geometry calibration writes (calibration.apply_result) and so what
 # `reset_calibration` puts back to the defaults. The arm settings a calibration
 # fits (`arm_*`) are left out on purpose: they are where the clamps physically
-# are, still the best guess for the camera after the solve is dropped. `arm_radius_mm = 0` means
-# "use the CAD arm" (scene_graph.effective_arm_radius).
+# are, still the best guess for the camera after the solve is dropped, and a
+# calibration writes them only from a fit the CAD arm explains
+# (`calibration.arm_fit_problems`). The v2 tape-measure fields (`arm_radius_mm`
+# and the camera offsets) no longer place the camera.
 CALIBRATION_FIELDS: tuple[str, ...] = (
     "calibrated", "calib_rig_id", "calib_encoder_zero", "calib_motor_cal",
     "calib_extrinsic", "calib_board_world", "calib_arm_fit",

@@ -26,9 +26,11 @@ The electronics side is below.
 
 ## Mechanics
 
-The geometry the software uses comes from the v2 CAD
-([`cad/v2/assembly/Orbiter.glb`](../cad/v2/assembly), exported from the
-Fusion model, version 225). The world frame is millimetres, Z up, the
+The geometry the software uses comes from the v4 CAD
+([`cad/v4/assembly/Orbiter.glb`](../cad/v4/assembly), exported from the
+Fusion model, version 270), with the arm's joints from
+[`cad/v4/freecad/build_report.json`](../cad/v4/freecad). The frame and the
+drives are the v2 ones; the bill of materials above still lists the v2 arm. The world frame is millimetres, Z up, the
 machine standing on z = 0, the azimuth axis on the Z axis.
 
 | Quantity | Value | Where it comes from |
@@ -37,13 +39,20 @@ machine standing on z = 0, the azimuth axis on the Z axis.
 | Elevation axis | along X, at y = 0, z = 127.18 mm | `ORB_ROTOR_elevation` in the GLB: centre of the 6008 inner rings |
 | Axes crossing | yes — the elevation axis passes through the azimuth axis | both rotors at y = 0 |
 | Platform | 120 mm disc, top at z = 118.64 mm (8.5 mm under the elevation axis) | `BasePlatformInsert Taper` |
-| Orbit arm | 25 × 25 mm tube along +Y at el = 0; tip 225.0 mm from the elevation axis, centred at x = 179 mm | `OrbitArm` |
+| Orbit arm | 25 × 25 mm tube, tip 225.0 mm from the elevation axis | `OrbitArm` |
+| Cross clamp | slides on the orbit arm, −8 … +60 mm (−8 = at the arm's tip) | joint `Cross clamp on OrbitArm` |
+| Camera tube | D25 × 1.5 mm, 500 mm, rigid in the cross clamp, along X | `Tube D25x1.5` |
+| Laser clamp | slides on the tube, −371.1 … +2.9 mm | joint `Laser clamp on tube` |
+| Phone clamp | slides on the tube, −333.1 … +40.9 mm, and turns about it ±15° | joint `Phone clamp on tube` |
 | Elevation travel | −25° … +90° (0 = arm horizontal) | the arm meets the cross rail at −28.8° in the model; nothing stops it upward. `ORBITER_EL_MIN_DEG` / `_MAX_DEG` in firmware menuconfig |
 
-In the model the arm rests 0.84° below horizontal. Where the camera sits on
-the arm is not part of the model: the server takes it from the hand-eye
-calibration, and before that from the arm radius and camera offset in the
-UI (an unset arm radius defaults to the arm's 225 mm reach).
+The model is exported with the arm raised 26.82°. The slide and tilt ranges
+are the Fusion joint values; the server takes them from the build report
+(`server/orbiter_server/geom/arm.py`). Before a calibration the camera and
+the laser sit where the arm settings in the UI (Machine config → Arm (v4))
+put the CAD phone and laser. A calibration solves the camera mount and fits
+those settings to it. The two tube clamps share the tube, so the server
+refuses settings that make them overlap.
 
 ## Pin assignment (ESP32-D0WD-V3 dev board)
 

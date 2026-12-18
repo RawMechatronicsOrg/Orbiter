@@ -8,6 +8,8 @@
 
 This is a sketch, not a step-by-step manual. The CAD geometry is the
 source of truth — open [`cad/assembly/Orbiter.glb`](../cad/assembly/Orbiter.glb)
+(the v1 rig; the current one is
+[`cad/v4/assembly/Orbiter.glb`](../cad/v4/assembly))
 in Blender / Meshlab / your slicer and you'll see how the pieces fit.
 
 ## Print orientation

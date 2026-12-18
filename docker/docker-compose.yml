@@ -18,9 +18,9 @@ services:
     volumes:
       - ./data:/data
       # The CAD export is the source of truth for the rig geometry, but the
-      # server image ships only orbiter_server/ — rig_model's "repo checkout"
-      # candidate resolves to /cad/v4/assembly/Orbiter.glb inside the container,
-      # which does not exist. Mount the v4 folder read-only and point at the GLB
+      # server image ships only orbiter_server/ — rig_model's repo path
+      # resolves to /cad/v4/assembly/Orbiter.glb inside the container, which
+      # does not exist. Mount the v4 folder read-only and point at the GLB
       # explicitly: the arm's joints are read from its freecad/build_report.json
       # (geom/arm.py), so the GLB alone is not enough.
       - ../cad/v4:/opt/orbiter/cad:ro

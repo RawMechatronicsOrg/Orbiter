@@ -93,6 +93,10 @@ _LINK_PARTS: dict[str, tuple[str, ...]] = {
 }
 LINK_NAMES = {CROSS: "Cross clamp and tube", LASER: "Laser mount", PHONE: "Phone clamp"}
 
+#: The two clamps that slide on the tube, one part of each link: they share
+#: the tube, so their slides must leave them apart (`ArmModel.clamp_gap_mm`).
+_TUBE_CLAMPS = {LASER: "Tube Base Clamp D25:1", PHONE: "Tube Base Clamp D25:2"}
+
 _PHONE_NODE = "Galaxy S24"
 _LASER_NODE = "Line Laser 12x30"
 
@@ -133,13 +137,15 @@ class ArmFit:
     angle between the optical axes. `roll_deg` is the turn about the optical
     axis between the two camera frames; it is not fitted (a quarter turn there
     is the image orientation, not the arm). `at_limit` names settings the fit
-    pushed to a joint limit."""
+    pushed to a joint limit, `clamp_gap_mm` is the gap left between the two
+    tube clamps (negative: they would overlap)."""
 
     settings: ArmSettings
     position_mm: float
     axis_deg: float
     roll_deg: float
     at_limit: tuple[str, ...]
+    clamp_gap_mm: float
 
     def as_dict(self) -> dict:
         return {
@@ -148,6 +154,7 @@ class ArmFit:
             "axis_deg": round(self.axis_deg, 3),
             "roll_deg": round(self.roll_deg, 2),
             "at_limit": list(self.at_limit),
+            "clamp_gap_mm": round(self.clamp_gap_mm, 2),
         }
 
 
@@ -297,6 +304,19 @@ class ArmModel:
             link: tuple(n for n in rig.children(EL_ROTOR) if any(p in n for p in pieces))
             for link, pieces in _LINK_PARTS.items()
         }
+        # Each tube clamp's extent along the tube at the model pose, from the
+        # tube joint's origin. Both clamps slide along the same line.
+        tube = self.joints["Phone clamp on tube"]
+        laser_joint = self.joints["Laser clamp on tube"]
+        if not (np.allclose(tube.axis, laser_joint.axis, atol=1e-6)
+                and np.allclose(tube.point, laser_joint.point, atol=0.01)):
+            raise ValueError("the laser and phone clamps do not slide along the same line")
+        axis = np.asarray(tube.axis)
+        self._clamp_span: dict[str, tuple[float, float]] = {}
+        for link, piece in _TUBE_CLAMPS.items():
+            node = next(n for n in self.links[link] if n.endswith(piece))
+            along = np.vstack([v for _, v, _ in rig.meshes(node)]) @ axis - float(np.asarray(tube.point) @ axis)
+            self._clamp_span[link] = (float(along.min()), float(along.max()))
         self.camera_model = _camera_in_model(rig)
         self.laser_model = _laser_in_model(rig)
         # math (EL frame at el = 0) ← world at the model pose
@@ -318,6 +338,31 @@ class ArmModel:
                     raise ValueError(f"{key} = {value} is outside {lo:.3f} … {hi:.3f}")
                 out[key] = float(value)
         return ArmSettings(**out)
+
+    def settings_lenient(self, **values: float | None) -> tuple[ArmSettings, tuple[str, ...]]:
+        """`settings`, except that a value outside its joint's range is
+        dropped alone (the model's value is used for it) instead of raising.
+        Returns the settings and the dropped keys."""
+        good, dropped = {}, []
+        for key, value in values.items():
+            if key not in self.limits:
+                raise ValueError(f"unknown arm setting {key!r}")
+            try:
+                self.settings(**{key: value})
+                good[key] = value
+            except ValueError:
+                dropped.append(key)
+        return self.settings(**good), tuple(dropped)
+
+    def clamp_gap_mm(self, s: ArmSettings) -> float:
+        """Gap along the tube between the laser clamp and the phone clamp at
+        `s`; negative when they would overlap (either clamp may be the outer
+        one). The jaws and the laser mount stand off the tube at other angles
+        and are not checked."""
+        m = self.model_settings
+        l_lo, l_hi = (v + s.laser_slide_mm - m.laser_slide_mm for v in self._clamp_span[LASER])
+        p_lo, p_hi = (v + s.phone_slide_mm - m.phone_slide_mm for v in self._clamp_span[PHONE])
+        return max(l_lo - p_hi, p_lo - l_hi)
 
     # ── the chain ─────────────────────────────────────────────────────────
 
@@ -393,7 +438,8 @@ class ArmModel:
         settings = ArmSettings(**{**base.as_dict(), **dict(zip(keys, map(float, sol.x)))})
         return ArmFit(settings=settings,
                       position_mm=float(np.linalg.norm(m[:3, 3] - target_p)),
-                      axis_deg=axis_deg, roll_deg=roll, at_limit=at_limit)
+                      axis_deg=axis_deg, roll_deg=roll, at_limit=at_limit,
+                      clamp_gap_mm=self.clamp_gap_mm(settings))
 
 
 def _export_files(glb: Path) -> tuple[Path, Path]:

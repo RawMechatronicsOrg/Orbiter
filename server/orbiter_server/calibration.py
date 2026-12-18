@@ -661,13 +661,40 @@ def board_in_world_mean(
     return board_world_stats(samples, R_cam_arm, t_cam_arm, turntable_axis).t_ref
 
 
+#: How far the CAD arm may miss the solved camera for a calibration to write
+#: the fitted arm settings. The clamps sit on the tubes to a millimetre or two
+#: and the solve is good to a few; a 10 mm or 3° miss means the arm is not
+#: built like the CAD (another phone holder, the phone seated otherwise) or
+#: the solve is off, and settings fitted to it would move the laser and the
+#: uncalibrated camera to a wrong place.
+ARM_FIT_MAX_POSITION_MM = 10.0
+ARM_FIT_MAX_AXIS_DEG = 3.0
+
+
+def arm_fit_problems(fit: dict[str, Any]) -> list[str]:
+    """Why an arm fit (`ArmFit.as_dict`) should not be written into the arm
+    settings; empty when it can be."""
+    problems = []
+    if fit["position_mm"] > ARM_FIT_MAX_POSITION_MM:
+        problems.append(f"lens {fit['position_mm']:.1f} mm off (over {ARM_FIT_MAX_POSITION_MM:g})")
+    if fit["axis_deg"] > ARM_FIT_MAX_AXIS_DEG:
+        problems.append(f"optical axis {fit['axis_deg']:.2f}° off (over {ARM_FIT_MAX_AXIS_DEG:g})")
+    if fit["at_limit"]:
+        problems.append(f"at a joint limit: {', '.join(fit['at_limit'])}")
+    if fit["clamp_gap_mm"] < 0:
+        problems.append(f"the tube clamps would overlap by {-fit['clamp_gap_mm']:.1f} mm")
+    return problems
+
+
 def fit_arm(extrinsic: MountTransform | None,
             laser_slide_mm: float | None = None) -> dict[str, Any] | None:
     """The cross slide, phone slide and phone tilt of the v4 arm that put its
     CAD camera closest to the solved mount (`geom.arm.ArmModel.fit`), with the
     residual the CAD chain leaves: the lens position and the optical axis it
     cannot reach, and the roll about the optical axis it does not fit. The
-    laser slide is not seen by this calibration and is passed through."""
+    laser slide is not seen by this calibration and is passed through.
+    `applied` says whether the fit is good enough to become the arm settings
+    (`arm_fit_problems` lists why not)."""
     if extrinsic is None:
         return None
     try:
@@ -676,10 +703,13 @@ def fit_arm(extrinsic: MountTransform | None,
         log.warning("no arm model to fit the mount to: %s", exc)
         return None
     try:
-        return arm.fit(extrinsic, laser_slide_mm=laser_slide_mm).as_dict()
+        fit = arm.fit(extrinsic, laser_slide_mm=laser_slide_mm).as_dict()
     except ValueError as exc:      # a stored laser slide outside its range
         log.warning("arm fit skipped: %s", exc)
         return None
+    fit["problems"] = arm_fit_problems(fit)
+    fit["applied"] = not fit["problems"]
+    return fit
 
 
 def derive_geometry(R_cam_arm: np.ndarray, t_cam_arm: np.ndarray) -> CalibrationResult:
@@ -1753,7 +1783,8 @@ async def run_calibration(
             f"calibration: arm — cross {arm_s['cross_slide_mm']:.1f} mm, "
             f"phone {arm_s['phone_slide_mm']:.1f} mm, tilt {arm_s['phone_tilt_deg']:.1f}° | "
             f"CAD leaves {fit['position_mm']:.1f} mm / {fit['axis_deg']:.2f}°"
-            + (f" | at limit: {', '.join(fit['at_limit'])}" if fit["at_limit"] else "")
+            + ("" if fit["applied"] else
+               " | NOT written to the arm settings: " + "; ".join(fit["problems"]))
         ))
 
     _ui_log("I", (
@@ -1805,9 +1836,10 @@ def apply_result(result: CalibrationResult) -> None:
     if result.turntable_axis_solved and result.turntable_cx_mm is not None:
         model.update(turntable_axis=(result.turntable_cx_mm, 0.0))
     # The arm settings the solved mount implies: they place the CAD arm (and
-    # the laser on it) where the calibrated camera is.
+    # the laser on it) where the calibrated camera is. A fit the CAD arm
+    # cannot explain (`arm_fit_problems`) is kept for display only.
     model.update(calib_arm_fit=result.arm_fit)
-    if result.arm_fit is not None:
+    if result.arm_fit is not None and result.arm_fit["applied"]:
         arm_s = result.arm_fit["settings"]
         model.update(
             arm_cross_slide_mm=arm_s["cross_slide_mm"],
