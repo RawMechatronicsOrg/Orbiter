@@ -568,7 +568,7 @@ esp_err_t handler_state(httpd_req_t *req)
  * time spent in between, formatting samples included, is then the rig's and
  * not the wire's. So t2 is the handler's first statement, and t3 goes at the
  * END of the body: `"t3_us"` is the last key. Everything before it is sent
- * first; then t3 is taken and the tail — `],"boot":N,"t3_us":N}` — goes out
+ * first; then t3 is taken and the tail — `,"boot":N,"t3_us":N}` — goes out
  * framed as the last chunk together with the chunked encoding's terminating
  * zero chunk, in ONE write: one small segment after t3, as the request was
  * one small segment before t2. (JSON keys have no order; the reply reads the
@@ -663,6 +663,10 @@ esp_err_t handler_poses(httpd_req_t *req)
         if (!poses_room(req, buf, &used, POSE_JSON_EVENT_MAX)) return ESP_FAIL;
         used += pose_json_event(buf + used, sizeof(buf) - used, &ev[i], i == 0);
     }
+    pose_stats_t st;
+    pose_sampler_stats(&st);
+    if (!poses_room(req, buf, &used, POSE_JSON_STATS_MAX)) return ESP_FAIL;
+    used += pose_json_stats(buf + used, sizeof(buf) - used, &st);
     /* Everything but the tail goes now (and with it the headers: the head is
      * never empty), so only the tail is left to go after t3. */
     if (httpd_resp_send_chunk(req, buf, (ssize_t)used) != ESP_OK) return ESP_FAIL;

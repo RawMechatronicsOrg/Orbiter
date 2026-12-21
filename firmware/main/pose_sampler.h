@@ -32,6 +32,9 @@ uint32_t pose_sampler_begin(const pose_query_t *q, int64_t *first, int64_t *last
 /** This boot's id: a random number drawn at pose_sampler_init, the same until the next reboot. */
 uint32_t pose_sampler_boot(void);
 
+/** A copy of the sampler's counters (pose_stats_t). */
+void pose_sampler_stats(pose_stats_t *out);
+
 /** pose_ring_copy on the rig's ring. Keep `n` small: the copy is made under a spinlock. */
 uint32_t pose_sampler_copy(uint64_t from, pose_sample_t *out, uint32_t n);
 

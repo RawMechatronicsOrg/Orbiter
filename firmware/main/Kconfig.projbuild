@@ -86,10 +86,11 @@ menu "Orbiter Configuration"
         default 200
         help
             How often the pose log reads both encoders for GET /poses
-            (docs/SWEEP.md). Each sample holds the encoder bus about 1 ms,
-            so 200 Hz leaves it free four fifths of the time; above 400 Hz
-            the other readers (moves, /state, the pose stream) would wait
-            for it more than they get it.
+            (docs/SWEEP.md). Each sample is one register read per axis,
+            0.3 to 1.3 ms of the encoder bus, and the sampler holds itself
+            to a quarter of the bus whatever that costs: above the rate
+            the bus allows it simply drops samples. stats.win_last_us in
+            GET /poses shows what a pair takes on the rig.
 
     config ORBITER_POSE_LOG_LEN
         int "Pose log length (samples)"

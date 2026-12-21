@@ -162,8 +162,9 @@ typedef struct {
 } motion_pose_read_t;
 
 /**
- * Read both encoders back to back, under the encoder-bus lock, and convert to
- * user angles — the same conversion as /state and the pose stream. Waits at
+ * Read both encoders back to back, one register read each (no median), under
+ * the encoder-bus lock, and convert to user angles — the same conversion as
+ * /state and the pose stream. Waits at
  * most `wait_ticks` FreeRTOS ticks for the bus; a caller that must not hold
  * up anyone passes a small number and skips the reading when it is busy.
  *

@@ -26,29 +26,41 @@ static const char *TAG = "poses";
  * handlers:
  *
  *   1. It waits for the bus at most BUS_WAIT_TICKS (one tick, 10 ms at the
- *      default 100 Hz tick; the other readers hold it ~1 ms). Still busy:
+ *      default 100 Hz tick; the other readers hold it a few ms). Still busy:
  *      the sample is skipped, never made up. The gap shows in the times.
  *   2. It runs at most once per timer tick and never catches up. A tick that
  *      arrives while a sample is being taken is dropped, so a sampler that
  *      falls behind loses rate instead of reading back to back.
  *   3. After a reading that was no use — a read failed, or the pair took
  *      longer than WINDOW_MAX_US — it rests ten times as long as it held the
- *      bus, and longer for a run of them (pose_backoff_step, pose_log.h). The
- *      AS5600 driver retries a transaction three times with a 30 ms timeout,
- *      so one reading can hold the bus 90 ms and still succeed, or 270 ms per
- *      axis and fail; without the rest, the next tick would take the bus
- *      straight back, and the moves and /state, which wait for it without a
- *      timeout, would stall.
+ *      bus, and longer for a run of them; kept readings rest only when their
+ *      bus time adds up past half the time (pose_backoff_step,
+ *      pose_log.h). The AS5600 driver retries a transaction three times with
+ *      a 30 ms timeout, so one reading can hold the bus 90 ms and still
+ *      succeed, or 90 ms per axis and fail; without the rest, the next tick
+ *      would take the bus straight back, and the moves and /state, which wait
+ *      for it without a timeout, would stall.
+ *
+ * What a pair costs. Each axis is ONE read of the AS5600's ANGLE register
+ * (motion_read_pose; the median of three is for /state and the moves): on
+ * the wire START, address+W, register, repeated START, address+R, two data
+ * bytes, STOP — about 47 clocks, 118 us at 400 kHz — plus the IDF driver's
+ * setup and interrupt handling. The rig's first run, with the median's six
+ * transactions a pair, put a transaction at roughly 0.6 ms all told (pairs
+ * of 4 ms and more were common), so a single-read pair should take 0.3 to
+ * 1.3 ms, which at 200 Hz is 6 to 26 % of the bus — and the share limit
+ * holds it at 50 % whatever the transactions cost. `stats.win_last_us` in
+ * GET /poses shows the real figure.
  *
  * It runs ABOVE httpd and the motion runner (priority 6 vs their 5). That is
  * the opposite of pose_tick, and safe for the same reason pose_tick's rules
- * are: it holds the bus ~1 ms in every 5 and waits for nobody for long. The
- * priority buys the timing. Each I2C transaction blocks the task; at a lower
- * priority it would resume only when httpd let go of the CPU, stretching the
- * gap between the AZ and the EL read — and the stamp is only as good as that
- * gap is short. A reading whose two reads took longer than WINDOW_MAX_US is
- * dropped: its stamp could be off by more than the clock exchange itself
- * (1-3 ms, SWEEP.md).
+ * are: it holds the bus a small part of the time and waits for nobody for
+ * long. The priority buys the timing. Each I2C transaction blocks the task;
+ * at a lower priority it would resume only when httpd let go of the CPU,
+ * stretching the gap between the AZ and the EL read — and the stamp is only
+ * as good as that gap is short. A pair is accepted up to WINDOW_MAX_US: its
+ * stamp, the middle, is then within 6 ms of either read, 0.02 deg at a
+ * sweep's 3 deg/s. A slower one is dropped.
  *
  * The rate comes from a GPTimer, a hardware timer of its own. Not vTaskDelay:
  * at the 100 Hz scheduler tick it cannot wait less than 10 ms. Not an
@@ -62,7 +74,7 @@ static const char *TAG = "poses";
  * carries the time of its own reads.
  */
 #define BUS_WAIT_TICKS      1
-#define WINDOW_MAX_US       4000
+#define WINDOW_MAX_US       12000
 #define PERIOD_US           (1000000u / POSE_HZ)
 #define SLOW_WARN_RUN       10      /* slow pairs in a row before saying so */
 #define SAMPLER_PRIORITY    6
@@ -71,7 +83,7 @@ static const char *TAG = "poses";
 /*
  * The ring and the events, under one spinlock. Every critical section is a
  * push or a copy of at most a few hundred bytes — microseconds — so the lock
- * never needs to block anyone, and it works from any task (the esp_timer
+ * never needs to block anyone, and it works from any task (the lease's watch
  * task switches the laser off when the control lease runs out).
  */
 static pose_slot_t        s_slots[POSE_LEN];
@@ -81,13 +93,18 @@ static portMUX_TYPE       s_lk = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t       s_task;
 static gptimer_handle_t   s_timer;
 static uint32_t           s_boot;      /* this boot's id, GET /poses `boot` */
+static pose_stats_t       s_stats;     /* GET /poses `stats`, under s_lk   */
 
 /* The GPTimer's alarm, in interrupt context: wake the sampler, nothing more. */
 static bool IRAM_ATTR tick_isr(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata,
                                void *ctx)
 {
-    (void)arg;
-    xTaskNotifyGive(s_task);
+    (void)timer;
+    (void)edata;
+    (void)ctx;
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(s_task, &woken);
+    return woken == pdTRUE;     /* the driver yields on true */
 }
 
 static uint8_t current_flags(void)
@@ -148,8 +165,12 @@ static void sampler_task(void *arg)
         if (outcome == POSE_READ_OK) too_slow = 0;
         if (outcome != POSE_READ_BUSY) failing = (outcome == POSE_READ_FAILED);
 
-        /* Rule 3: rest after a reading that was no use, rounded up to whole ticks. */
-        uint32_t rest_ms = pose_backoff_step(&backoff, outcome, rd.window_us);
+        /* Rule 3: rest after a reading that was no use, or when the bus time
+         * adds up; rounded up to whole ticks. */
+        uint32_t rest_ms = pose_backoff_step(&backoff, outcome, rd.window_us, PERIOD_US);
+        portENTER_CRITICAL(&s_lk);
+        pose_stats_note(&s_stats, outcome, rd.window_us, rest_ms, esp_timer_get_time());
+        portEXIT_CRITICAL(&s_lk);
         if (rest_ms) vTaskDelay((rest_ms + portTICK_PERIOD_MS - 1) / portTICK_PERIOD_MS);
 
         /* Rule 2: ticks that came while this one worked (or rested) are dropped. */
@@ -218,6 +239,13 @@ uint32_t pose_sampler_begin(const pose_query_t *q, int64_t *first, int64_t *last
 }
 
 uint32_t pose_sampler_boot(void) { return s_boot; }
+
+void pose_sampler_stats(pose_stats_t *out)
+{
+    portENTER_CRITICAL(&s_lk);
+    *out = s_stats;
+    portEXIT_CRITICAL(&s_lk);
+}
 
 uint32_t pose_sampler_copy(uint64_t from, pose_sample_t *out, uint32_t n)
 {

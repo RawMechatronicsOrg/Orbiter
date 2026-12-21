@@ -76,17 +76,21 @@ uint32_t pose_ring_begin(const pose_ring_t *r, const pose_query_t *q,
 
 /* ── Backoff ────────────────────────────────────────────────────────────── */
 
-uint32_t pose_backoff_step(pose_backoff_t *b, pose_read_t r, uint32_t held_us)
+uint32_t pose_backoff_step(pose_backoff_t *b, pose_read_t r, uint32_t held_us, uint32_t period_us)
 {
-    switch (r) {
-        case POSE_READ_OK:
-            b->bad_run    = 0;
-            b->backoff_ms = 0;
-            return 0;
-        case POSE_READ_BUSY:
-            return 0;
-        default:
-            break;
+    if (r == POSE_READ_BUSY) return 0;
+
+    if (r == POSE_READ_OK) {
+        b->bad_run    = 0;
+        b->backoff_ms = 0;
+        uint32_t allow = period_us / POSE_SHARE_DIV;
+        uint64_t debt  = (uint64_t)b->debt_us + held_us;
+        b->debt_us = (debt > allow) ? (uint32_t)(debt - allow) : 0;
+        if (b->debt_us <= POSE_DEBT_MAX_US) return 0;
+        /* Rest until the allowance has paid the debt off, rounded up to a ms. */
+        uint64_t rest = ((uint64_t)b->debt_us * POSE_SHARE_DIV + 999) / 1000;
+        b->debt_us = 0;
+        return (uint32_t)rest;
     }
 
     if (++b->bad_run >= 2) {
@@ -97,6 +101,36 @@ uint32_t pose_backoff_step(pose_backoff_t *b, pose_read_t r, uint32_t held_us)
     uint64_t rest = ((uint64_t)held_us * POSE_REST_FACTOR + 999) / 1000;
     if (rest < b->backoff_ms) rest = b->backoff_ms;
     return (rest > UINT32_MAX) ? UINT32_MAX : (uint32_t)rest;
+}
+
+/* ── Stats ──────────────────────────────────────────────────────────────── */
+
+void pose_stats_note(pose_stats_t *st, pose_read_t r, uint32_t held_us, uint32_t rest_ms, int64_t now_us)
+{
+    switch (r) {
+        case POSE_READ_OK:     st->ok++;     break;
+        case POSE_READ_SLOW:   st->slow++;   break;
+        case POSE_READ_FAILED: st->failed++; break;
+        default:               st->busy++;   break;
+    }
+    st->rest_ms_total += rest_ms;
+    if (r == POSE_READ_BUSY) return;            /* held nothing */
+
+    int64_t age = now_us - st->bucket_start_us;
+    if (age >= POSE_STATS_BUCKET_US) {
+        /* The bucket ended: it becomes the previous one — unless a whole
+         * bucket went by without a reading, and then the previous is empty. */
+        st->win_max_prev_us = (age < 2 * (int64_t)POSE_STATS_BUCKET_US) ? st->win_max_cur_us : 0;
+        st->win_max_cur_us  = 0;
+        st->bucket_start_us = now_us;
+    }
+    if (held_us > st->win_max_cur_us) st->win_max_cur_us = held_us;
+    st->win_last_us = held_us;
+}
+
+uint32_t pose_stats_win_max(const pose_stats_t *st)
+{
+    return (st->win_max_cur_us > st->win_max_prev_us) ? st->win_max_cur_us : st->win_max_prev_us;
 }
 
 /* ── Events ─────────────────────────────────────────────────────────────── */
@@ -257,7 +291,17 @@ size_t pose_json_event(char *buf, size_t len, const pose_event_t *e, bool first_
                         pose_event_name((pose_event_kind_t)e->kind), (unsigned)e->value), len);
 }
 
+size_t pose_json_stats(char *buf, size_t len, const pose_stats_t *st)
+{
+    return put(snprintf(buf, len,
+                        "],\"stats\":{\"ok\":%" PRIu32 ",\"slow\":%" PRIu32 ",\"failed\":%" PRIu32
+                        ",\"busy\":%" PRIu32 ",\"win_last_us\":%" PRIu32 ",\"win_max_us\":%" PRIu32
+                        ",\"rest_ms_total\":%" PRIu64 "}",
+                        st->ok, st->slow, st->failed, st->busy,
+                        st->win_last_us, pose_stats_win_max(st), st->rest_ms_total), len);
+}
+
 size_t pose_json_tail(char *buf, size_t len, uint32_t boot, int64_t t3_us)
 {
-    return put(snprintf(buf, len, "],\"boot\":%" PRIu32 ",\"t3_us\":%" PRId64 "}", boot, t3_us), len);
+    return put(snprintf(buf, len, ",\"boot\":%" PRIu32 ",\"t3_us\":%" PRId64 "}", boot, t3_us), len);
 }

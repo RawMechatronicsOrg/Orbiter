@@ -31,6 +31,15 @@ esp_err_t encoder_read_raw(enc_axis_t axis, uint16_t *out_raw);
 esp_err_t encoder_read_angle(enc_axis_t axis, float *out_deg);
 
 /**
+ * Read angle in degrees (0.0–360.0) from ONE read of the ANGLE register — no
+ * median, same scale as encoder_read_angle. For the pose log's sampler
+ * (pose_sampler.c), which reads both axes 200 times a second: there the
+ * median's three transactions per axis cost more bus time than they buy, as
+ * its samples are fitted downstream anyway.
+ */
+esp_err_t encoder_read_angle_once(enc_axis_t axis, float *out_deg);
+
+/**
  * Read magnet sanity flags (AS5600 STATUS reg 0x0B re-mapped), both axes:
  *     bit0 = magnet missing (!MD)
  *     bit1 = magnet too weak (ML)

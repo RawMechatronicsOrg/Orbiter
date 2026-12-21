@@ -284,20 +284,32 @@ task holding the bus starved the HTTP handlers:
   cannot time 5 ms), and a tick that arrives while a sample is being taken is
   dropped, so a sampler that falls behind loses rate instead of reading back
   to back.
+- **It reads little.** One register read per axis, not the median of three
+  that `/state`, the moves and the pose stream use: about 47 bus clocks
+  (118 µs at 400 kHz) plus the driver's own time, 0.3 to 1.3 ms for the pair.
+  The first rig run with the median — six transactions a pair, often over
+  4 ms — got 48 samples/s standing still and far fewer while spinning.
+- **It holds itself to half of the bus.** A kept pair costs no rest,
+  however slow (up to 12 ms is kept); what kept pairs hold beyond half
+  of the tick period is a debt, and only when it passes 25 ms does the
+  sampler rest until it is paid off.
 - **It rests after a reading that was no use** — a read failed, or the pair
-  took longer than 4 ms: ten times as long as that reading held the bus,
+  took longer than 12 ms: ten times as long as that reading held the bus,
   and from the second in a row at least a backoff doubling from 10 ms to 1 s.
   The AS5600 driver retries each transaction three times with a 30 ms
-  timeout, so one reading can hold the bus 90 ms and still succeed, or
-  270 ms per axis and fail; the rest keeps the sampler's share of the bus
-  under a tenth whatever the bus does, and the moves and `/state`, which
-  wait for it without a timeout, are never stalled behind it.
+  timeout, so one reading can hold the bus 90 ms and still succeed or fail;
+  the rest keeps the moves and `/state`, which wait for the bus without a
+  timeout, from stalling behind it.
 
 It runs at priority 6, above httpd and the motion runner (5): every I2C
 transaction blocks it, and at a lower priority it would resume only when
 httpd let go of the CPU, stretching the time between the AZ and the EL read
-that the one stamp has to cover. A sample whose reads took longer than 4 ms
-is dropped. At 200 Hz the sampler holds the bus about 1 ms in every 5.
+that the one stamp has to cover. A sample whose reads took longer than 12 ms
+is dropped. At 200 Hz the sampler holds the bus 6 to 26 % of the time.
+
+Every reply also carries `stats` — readings by outcome since boot, the last
+and the longest recent bus hold, the time spent resting — because the
+sampler's warnings only reach the serial console.
 
 Every reply carries a `boot` id, a random number drawn when the sampler
 starts, so a client can tell a restarted rig from the one it was following
@@ -306,18 +318,6 @@ even when the new log has already counted past where it was.
 The ring costs 24 bytes a sample in static RAM (24 KB at the default), the
 task 4 KB of stack.
 
-## Host tests
-
-The control lease's state machine ([`main/lease.c`](../firmware/main/lease.c))
-and the pose log's ring ([`main/pose_log.c`](../firmware/main/pose_log.c)) are
-plain C with the time passed in, so they run on the build machine:
-
-```bash
-cd firmware/main/host_tests
-gcc -fsanitize=address,undefined -I.. lease_test.c ../lease.c -o lease_test && ./lease_test
-gcc -fsanitize=address,undefined -I.. pose_log_test.c ../pose_log.c -o pose_log_test && ./pose_log_test
-python route_policy.py
-```
 ### Timers: no ISR-dispatched esp_timer, ever
 
 In ESP-IDF v6.0.1 an esp_timer with `ESP_TIMER_ISR` dispatch starves every
@@ -350,6 +350,18 @@ So:
 - `CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD` is off in
   `sdkconfig.defaults`, so `ESP_TIMER_ISR` does not compile. Keep it off.
 
+## Host tests
+
+The control lease's state machine ([`main/lease.c`](../firmware/main/lease.c))
+and the pose log's ring ([`main/pose_log.c`](../firmware/main/pose_log.c)) are
+plain C with the time passed in, so they run on the build machine:
+
+```bash
+cd firmware/main/host_tests
+gcc -fsanitize=address,undefined -I.. lease_test.c ../lease.c -o lease_test && ./lease_test
+gcc -fsanitize=address,undefined -I.. pose_log_test.c ../pose_log.c -o pose_log_test && ./pose_log_test
+python route_policy.py
+```
 
 (`cl /fsanitize=address /I.. lease_test.c ..\lease.c` with MSVC, and the same
 for `pose_log_test.c`.) `lease_test` covers claim, renewal, conflict, forced

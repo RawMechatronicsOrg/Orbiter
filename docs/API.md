@@ -161,6 +161,8 @@ this way, and how the phone uses it, is in
     [123450001234, "laser", 1],
     [123450512345, "spin_az", 1]
   ],
+  "stats": { "ok": 81234, "slow": 2, "failed": 0, "busy": 31,
+             "win_last_us": 610, "win_max_us": 2480, "rest_ms_total": 26 },
   "boot": 3735928559,
   "t3_us": 123456789410
 }
@@ -170,6 +172,7 @@ this way, and how the phone uses it, is in
 |-------|---------|
 | `t2_us` | ESP time (`esp_timer_get_time()`, µs since boot) as the request arrived. |
 | `t3_us` | ESP time just before the last of the reply went out. It is the **last** key on purpose: the phone takes `t4` once the whole reply is in, so everything before it — formatting and sending the samples — is sent first and counts between `t2` and `t3`, and only the tail (`boot`, `t3_us` and the end of the chunked encoding) leaves after it, in one write. |
+| `stats` | What the sampler has been doing, so a thin log explains itself without a serial console. Readings since boot by outcome: `ok` (kept), `slow` (the pair took over 12 ms: dropped), `failed` (a read failed), `busy` (the bus was taken: nothing read). `win_last_us`: how long the last reading held the bus; `win_max_us`: the longest in the last 5 to 10 s. `rest_ms_total`: time spent resting since boot (see Gaps). Busy readings hold nothing and leave the windows alone. |
 | `boot` | This boot's id: a random 32-bit number drawn when the rig started, the same in every reply until it restarts. A different `boot` than last time means a new clock and a new sequence. |
 | `hz` | The sampling rate the rig is built with (`ORBITER_POSE_LOG_HZ`). |
 | `first`, `last` | Oldest and newest sequence numbers held as the reply began. `first > after + 1`: the samples between were overwritten before anyone asked — a gap to record. Before the first sample after boot, `first` is 0 and `last` is -1. |
@@ -179,8 +182,8 @@ this way, and how the phone uses it, is in
 | Sample field | Meaning |
 |--------------|---------|
 | `seq` | +1 per stored sample, from 0 at boot, never reused while the rig is up. |
-| `t_us` | ESP time in the middle of the two encoder reads (AZ, then EL; about 1 ms for the pair). |
-| `az_deg`, `el_deg` | User angles, the same as `/state` reports, to 3 decimals. |
+| `t_us` | ESP time in the middle of the two encoder reads (AZ, then EL; one register read each, 0.3 to 1.3 ms for the pair). |
+| `az_deg`, `el_deg` | User angles, converted as `/state` converts them, to 3 decimals — from one read per axis, where `/state` takes the median of three. |
 | `az_steps`, `el_steps` | The stepper microstep counters, read between the two encoders: +1 per microstep one way, -1 the other, since boot (a motor calibration zeroes its axis's counter). |
 | `flags` | Bits: `1` laser on, `2` AZ spinning, `4` EL spinning, `8` motors energised, `16` a move or jog is running. |
 
@@ -194,14 +197,18 @@ An event is a change: switching off what is already off records nothing. Its
 time is taken right after the pin or the step generator switched.
 
 **Gaps.** A sample is skipped — never made up — when the encoder bus stays
-busy for a scheduler tick (10 ms), when the two reads take longer than 4 ms
-(the one time could not stand for both angles), and when a read fails. After
-a slow or failed reading the sampler stays off the bus ten times as long as
-that reading held it, and longer for a run of them (doubling from 10 ms to
-1 s), so it never owns the bus for more than a small part of the time. The
-gap shows in `t_us`; `seq` stays contiguous, it counts stored samples. A
-caller that falls more than `len / hz` seconds behind (`capabilities.poses`
-in [`/health`](#get-health); 5 s at the defaults) sees `first > after + 1`.
+busy for a scheduler tick (10 ms), when the two reads take longer than 12 ms
+(their stamp, the middle, could be 6 ms from either read), and when a read
+fails. Each sample is one register read per axis — not the median of three
+`/state` uses — 0.3 to 1.3 ms for the pair. A pair that was kept costs no
+rest, however slow; the sampler only holds the bus half of the time
+overall, resting when kept pairs add up past that. After a failed reading or
+a pair over 12 ms it stays off the bus ten times as long as that reading held
+it, and from the second in a row at least a backoff doubling from 10 ms to
+1 s. `stats` shows which of these is happening. The gap shows in `t_us`;
+`seq` stays contiguous, it counts stored samples. A caller that falls more
+than `len / hz` seconds behind (`capabilities.poses` in
+[`/health`](#get-health); 5 s at the defaults) sees `first > after + 1`.
 
 **Reboot.** A rig that restarts begins again at sequence 0 and ESP time 0,
 with a new `boot`. Compare `boot`, not just `last < after`: by the time the

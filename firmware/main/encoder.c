@@ -245,3 +245,15 @@ esp_err_t encoder_read_angle(enc_axis_t axis, float *out_deg)
     enc_io_unlock();
     return ret;
 }
+
+esp_err_t encoder_read_angle_once(enc_axis_t axis, float *out_deg)
+{
+    as5600_t *s = enc_for(axis);
+    if (!out_deg || !s) return ESP_ERR_INVALID_ARG;
+    uint16_t raw;
+    enc_io_lock();
+    esp_err_t ret = as5600_read_angle_raw12(s, &raw);
+    enc_io_unlock();
+    if (ret == ESP_OK) *out_deg = (float)raw * (360.0f / (float)AS5600_COUNTS);
+    return ret;
+}

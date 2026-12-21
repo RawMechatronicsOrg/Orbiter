@@ -287,55 +287,113 @@ static void test_begin(void)
     CHECK(first == 13 && last == 20);
 }
 
-/* The sampler's rest after readings that were no use. */
+/* The sampler's rest: after readings that were no use, and when kept ones add up. */
 static void test_backoff(void)
 {
     pose_backoff_t b;
     memset(&b, 0, sizeof(b));
+#define STEP(r, h) pose_backoff_step(&b, (r), (h), 5000)   /* 200 Hz: 2500 us allowed a reading */
 
-    /* good and busy readings never rest */
-    CHECK(pose_backoff_step(&b, POSE_READ_OK, 1200) == 0);
-    CHECK(pose_backoff_step(&b, POSE_READ_BUSY, 0) == 0);
+    /* kept and busy readings: no rest */
+    CHECK(STEP(POSE_READ_OK, 600) == 0 && b.debt_us == 0);
+    CHECK(STEP(POSE_READ_BUSY, 0) == 0);
+    for (int k = 0; k < 1000; k++) CHECK(STEP(POSE_READ_OK, 2500) == 0);   /* a bus at the allowance */
+    CHECK(b.debt_us == 0);
 
-    /* one slow pair: ten times its hold, rounded up to a whole ms */
-    CHECK(pose_backoff_step(&b, POSE_READ_SLOW, 4500) == 45);
-    CHECK(pose_backoff_step(&b, POSE_READ_OK, 1000) == 0);
-    CHECK(pose_backoff_step(&b, POSE_READ_SLOW, 4001) == 41);
+    /* an odd slow pair that was kept costs nothing; quicker ones pay it back */
+    CHECK(STEP(POSE_READ_OK, 11000) == 0 && b.debt_us == 8500);
+    CHECK(STEP(POSE_READ_OK, 600) == 0 && b.debt_us == 6600);
+    for (int k = 0; k < 14; k++) STEP(POSE_READ_OK, 600);
+    CHECK(b.debt_us == 0);
 
-    /* a good reading ends the run: the next slow one is a first again */
-    CHECK(pose_backoff_step(&b, POSE_READ_OK, 1000) == 0);
-    CHECK(b.bad_run == 0 && b.backoff_ms == 0);
+    /* two at the limit in a row still cost nothing; a third rests 2x the debt */
+    CHECK(STEP(POSE_READ_OK, 12000) == 0);
+    CHECK(STEP(POSE_READ_OK, 12000) == 0 && b.debt_us == 19000);
+    CHECK(STEP(POSE_READ_OK, 12000) == 57 && b.debt_us == 0);      /* 28500 us x 2 */
 
-    /* 90 ms in the driver's retries, then success: 0.9 s off the bus */
-    CHECK(pose_backoff_step(&b, POSE_READ_SLOW, 90000) == 900);
-    pose_backoff_step(&b, POSE_READ_OK, 1000);
+    /* a bus that stays a little slow: the share settles at half */
+    memset(&b, 0, sizeof(b));
+    uint64_t held = 0, elapsed = 0;
+    for (int k = 0; k < 1000; k++) {
+        uint32_t rest = STEP(POSE_READ_OK, 3000);
+        held    += 3000;
+        elapsed += 5000 + (uint64_t)rest * 1000;
+    }
+    CHECK(held * 100 / elapsed <= 51);
+    CHECK(held * 100 / elapsed >= 49);      /* and it is not throttled further */
 
-    /* a dead sensor holding the bus 270 ms a try: 2.7 s each time */
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 270000) == 2700);
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 270000) == 2700);
-    pose_backoff_step(&b, POSE_READ_OK, 1000);
+    /* a pair over the limit (dropped): ten times its hold */
+    memset(&b, 0, sizeof(b));
+    CHECK(STEP(POSE_READ_SLOW, 13000) == 130);
+    CHECK(STEP(POSE_READ_OK, 600) == 0);
+    CHECK(b.bad_run == 0 && b.backoff_ms == 0);     /* a kept reading ends the run */
+
+    /* 90 ms in the driver's retries, succeeding or not: 0.9 s off the bus */
+    CHECK(STEP(POSE_READ_SLOW, 90000) == 900);
+    CHECK(STEP(POSE_READ_FAILED, 90000) == 900);    /* second in a row: the hold still wins */
+    STEP(POSE_READ_OK, 600);
 
     /* quick failures: from the second on, a doubling backoff takes over */
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 300) == 3);
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 300) == 10);
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 300) == 20);
-    CHECK(pose_backoff_step(&b, POSE_READ_BUSY, 0) == 0);           /* a busy bus does not end the run */
-    CHECK(pose_backoff_step(&b, POSE_READ_SLOW, 5000) == 50);       /* slow counts as no use too */
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 300) == 80);
-    for (int k = 0; k < 10; k++) pose_backoff_step(&b, POSE_READ_FAILED, 300);
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 300) == POSE_BACKOFF_MAX_MS);
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 500000) == 5000); /* the hold still wins */
-    CHECK(pose_backoff_step(&b, POSE_READ_OK, 1000) == 0);
-    CHECK(pose_backoff_step(&b, POSE_READ_FAILED, 300) == 3);
+    CHECK(STEP(POSE_READ_FAILED, 300) == 3);
+    CHECK(STEP(POSE_READ_FAILED, 300) == 10);
+    CHECK(STEP(POSE_READ_FAILED, 300) == 20);
+    CHECK(STEP(POSE_READ_BUSY, 0) == 0);            /* a busy bus does not end the run */
+    CHECK(STEP(POSE_READ_SLOW, 13000) == 130);      /* slow counts as no use too; its hold wins */
+    CHECK(STEP(POSE_READ_FAILED, 300) == 80);
+    for (int k = 0; k < 10; k++) STEP(POSE_READ_FAILED, 300);
+    CHECK(STEP(POSE_READ_FAILED, 300) == POSE_BACKOFF_MAX_MS);
+    CHECK(STEP(POSE_READ_FAILED, 500000) == 5000);
+    CHECK(STEP(POSE_READ_OK, 600) == 0);
+    CHECK(STEP(POSE_READ_FAILED, 300) == 3);
 
     /* whatever happens, a bad reading is followed by at least ten times its
-     * hold off the bus: the sampler holds it at most 1/11 of the time */
+     * hold off the bus: over those the sampler holds it at most 1/11 */
     memset(&b, 0, sizeof(b));
-    static const uint32_t holds[] = { 1, 999, 4001, 30000, 90000, 270000, 4000000 };
+    static const uint32_t holds[] = { 1, 999, 12001, 30000, 90000, 270000, 4000000 };
     for (unsigned k = 0; k < sizeof(holds) / sizeof(holds[0]); k++) {
-        uint32_t rest = pose_backoff_step(&b, (k & 1) ? POSE_READ_SLOW : POSE_READ_FAILED, holds[k]);
+        uint32_t rest = STEP((k & 1) ? POSE_READ_SLOW : POSE_READ_FAILED, holds[k]);
         CHECK((uint64_t)rest * 1000 >= (uint64_t)holds[k] * 10);
     }
+#undef STEP
+}
+
+/* The sampler's counters for the reply's `stats`. */
+static void test_stats(void)
+{
+    pose_stats_t st;
+    memset(&st, 0, sizeof(st));
+    pose_stats_note(&st, POSE_READ_OK, 500, 0, 1000000);
+    pose_stats_note(&st, POSE_READ_OK, 700, 0, 1005000);
+    pose_stats_note(&st, POSE_READ_BUSY, 0, 0, 1010000);
+    pose_stats_note(&st, POSE_READ_SLOW, 13000, 130, 1015000);
+    pose_stats_note(&st, POSE_READ_FAILED, 300, 3, 1160000);
+    CHECK(st.ok == 2 && st.slow == 1 && st.failed == 1 && st.busy == 1);
+    CHECK(st.win_last_us == 300 && pose_stats_win_max(&st) == 13000 && st.rest_ms_total == 133);
+
+    /* a busy reading held nothing: the windows stay */
+    pose_stats_note(&st, POSE_READ_BUSY, 99999, 0, 1170000);
+    CHECK(st.busy == 2 && st.win_last_us == 300 && pose_stats_win_max(&st) == 13000);
+
+    /* the longest shows for 5 to 10 s, then goes */
+    pose_stats_note(&st, POSE_READ_OK, 400, 0, 6000000);
+    CHECK(pose_stats_win_max(&st) == 13000);
+    pose_stats_note(&st, POSE_READ_OK, 450, 0, 11500000);
+    CHECK(pose_stats_win_max(&st) == 450);
+    /* a long silence: nothing older carries over */
+    pose_stats_note(&st, POSE_READ_OK, 300, 0, 30000000);
+    CHECK(pose_stats_win_max(&st) == 300 && st.ok == 5);
+
+    char b[256];
+    CHECK(pose_json_stats(b, sizeof(b), &st) == strlen(b));
+    CHECK_STR(b, "],\"stats\":{\"ok\":5,\"slow\":1,\"failed\":1,\"busy\":2,"
+                 "\"win_last_us\":300,\"win_max_us\":300,\"rest_ms_total\":133}");
+
+    pose_stats_t big;
+    big.ok = big.slow = big.failed = big.busy = UINT32_MAX;
+    big.win_last_us = big.win_max_cur_us = big.win_max_prev_us = UINT32_MAX;
+    big.bucket_start_us = 0;
+    big.rest_ms_total = UINT64_MAX;
+    CHECK(pose_json_stats(b, sizeof(b), &big) < POSE_JSON_STATS_MAX);
 }
 
 static void test_json_pieces(void)
@@ -379,7 +437,7 @@ static void test_json_pieces(void)
     CHECK_STR(b, ",[123450001234,\"light\",3]");
 
     pose_json_tail(b, sizeof(b), 3735928559u, 123456789410LL);
-    CHECK_STR(b, "],\"boot\":3735928559,\"t3_us\":123456789410}");
+    CHECK_STR(b, ",\"boot\":3735928559,\"t3_us\":123456789410}");
 
     /* the longest each piece can be fits its *_MAX, NUL included */
     pose_sample_t w;
@@ -410,7 +468,7 @@ static void test_json_pieces(void)
  * small buffer that is "sent" (appended to `sent`) whenever the next piece
  * might not fit, and samples copied out of the ring in batches.
  */
-#define CHUNK 160
+#define CHUNK 256       /* at least POSE_JSON_STATS_MAX, as the firmware's 1400 is */
 static char   sent[16384];
 static size_t sent_len;
 static int    chunks;
@@ -465,10 +523,18 @@ static void build_reply(const pose_ring_t *r, const pose_events_t *e, const char
         room(buf, &used, POSE_JSON_EVENT_MAX);
         used += pose_json_event(buf + used, CHUNK - used, &ev[k], k == 0);
     }
+    pose_stats_t st;
+    memset(&st, 0, sizeof(st));
+    st.ok = 11;
+    room(buf, &used, POSE_JSON_STATS_MAX);
+    used += pose_json_stats(buf + used, CHUNK - used, &st);
     room(buf, &used, POSE_JSON_TAIL_MAX);
     used += pose_json_tail(buf + used, CHUNK - used, 7, 2000);
     flush(buf, &used);
 }
+
+#define STATS11 "],\"stats\":{\"ok\":11,\"slow\":0,\"failed\":0,\"busy\":0," \
+                "\"win_last_us\":0,\"win_max_us\":0,\"rest_ms_total\":0}"
 
 static void test_reply(void)
 {
@@ -480,7 +546,7 @@ static void test_reply(void)
 
     /* nothing held yet, max=0 */
     build_reply(&r, &e, "max=0");
-    CHECK_STR(sent, "{\"t2_us\":1000,\"hz\":200,\"first\":0,\"last\":-1,\"s\":[],\"ev\":[],\"boot\":7,\"t3_us\":2000}");
+    CHECK_STR(sent, "{\"t2_us\":1000,\"hz\":200,\"first\":0,\"last\":-1,\"s\":[],\"ev\":[" STATS11 ",\"boot\":7,\"t3_us\":2000}");
 
     for (uint64_t n = 0; n < 11; n++) {             /* holds 3..10 */
         pose_sample_t s;
@@ -496,7 +562,7 @@ static void test_reply(void)
     CHECK_STR(sent,
         "{\"t2_us\":1000,\"hz\":200,\"first\":3,\"last\":10,\"s\":["
         "[8,108,8.000,-0.008,8,-8,9],[9,109,9.000,-0.009,9,-9,9]"
-        "],\"ev\":[[50,\"laser\",1],[60,\"spin_az\",1]],\"boot\":7,\"t3_us\":2000}");
+        "],\"ev\":[[50,\"laser\",1],[60,\"spin_az\",1]" STATS11 ",\"boot\":7,\"t3_us\":2000}");
 
     /* all of them, in more batches and chunks than one */
     build_reply(&r, &e, "");
@@ -529,6 +595,7 @@ int main(void)
     test_select();
     test_begin();
     test_backoff();
+    test_stats();
     test_json_pieces();
     test_reply();
     printf("%d checks, %d failed\n", checks, fails);

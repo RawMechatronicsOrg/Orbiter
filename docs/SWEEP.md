@@ -116,6 +116,13 @@ Reply (`200`, JSON):
   lease runs out the light and the laser are switched off a microsecond or
   two apart and can share a `t_us`.
 
+- `stats`: what the sampler has been doing, so a thin log explains itself:
+  `{"ok": N, "slow": N, "failed": N, "busy": N, "win_last_us": N,
+  "win_max_us": N, "rest_ms_total": N}`. Readings since boot by outcome
+  (`ok` kept, `slow` over 12 ms and dropped, `failed`, `busy` — the bus was
+  taken, nothing read), how long the last reading held the bus and the
+  longest in the last 5 to 10 s, and the time spent resting since boot. The
+  caller parses it by key; it is for diagnosis, not for geometry.
 - `boot`: a random number the rig draws at start-up, the same in every reply
   until it restarts.
 
@@ -129,10 +136,14 @@ record late does not join two clocks.
 A malformed `after` or `max` is a `400`. `GET /health` announces the log as
 `capabilities.poses: {"hz": …, "len": …}`; a rig without it has no `/poses`.
 
-Each sample reads both encoders the way `/state` does (median of three per
-axis, about 1 ms for the pair) and is stamped in the middle of the pair; a
-pair that took longer than 4 ms is dropped. At 200 Hz the sampler holds the
-encoder bus about a fifth of the time. A ring slot is 24 bytes (24 KB at the
+Each sample reads each encoder once — one register read, linearised as
+`/state` does it but without `/state`'s median of three — and is stamped in
+the middle of the pair. A pair takes 0.3 to 1.3 ms; one slower than 12 ms is
+dropped (its stamp could be 6 ms from either read, 0.02 deg at 3 deg/s). The
+sampler holds itself to half of the encoder bus: a kept pair costs no
+rest, but kept pairs that add up past the half make it pause, and a failed
+read or a pair over 12 ms costs a rest ten times its length, more for a run
+of them. A ring slot is 24 bytes (24 KB at the
 default length). The AS5600's own filter adds a fixed lag of a few
 milliseconds that the stamp does not include: at 3 deg/s, 0.01 deg.
 

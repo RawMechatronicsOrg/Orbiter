@@ -160,6 +160,18 @@ static esp_err_t read_axis_raw(enc_axis_t ax, float *out)
     return e;
 }
 
+/*
+ * read_axis_raw from a single register read, no median: the pose log's
+ * sampler only (motion_read_pose). Linearised the same way, so it lives in
+ * the same corrected frame. Caller holds s_enc_mutex.
+ */
+static esp_err_t read_axis_once(enc_axis_t ax, float *out)
+{
+    esp_err_t e = encoder_read_angle_once(ax, out);
+    if (e == ESP_OK) *out = motorcal_correct((stepper_axis_t)ax, *out);
+    return e;
+}
+
 /* Encoder-bus-locked single-axis read. */
 static esp_err_t encoder_read_locked(enc_axis_t ax, float *out)
 {
@@ -365,12 +377,15 @@ bool motion_spinning_el(void)
 /*
  * The pose log's reading (pose_sampler.c). One lock for both axes, so nothing
  * gets onto the bus between them and the two reads stay as close together as
- * the bus allows (three AS5600 transactions each, ~1 ms for the pair). The
- * time is the middle of the pair: the angles were read within half the window
- * of it either side, and the caller drops a reading whose window says it was
- * held up. The step counters are read between the two encoders, which is
- * near enough the middle too — at a sweep's ~190 steps/s a counter moves
- * every 5 ms.
+ * the bus allows: ONE AS5600 transaction per axis, not the median of three
+ * that /state, the moves and pose_tick use. On the rig the median's six
+ * transactions a pair took 4 ms and more, which at 200 Hz left the bus to
+ * nobody else; the sampler's samples are fitted downstream and need no
+ * median. The time is the middle of the pair: the angles were read within
+ * half the window of it either side, and the caller drops a reading whose
+ * window says it was held up. The step counters are read between the two
+ * encoders, which is near enough the middle too — at a sweep's ~190 steps/s
+ * a counter moves every 5 ms.
  *
  * Unlike pose_tick this leaves s_pos alone: it only reads.
  */
@@ -380,10 +395,10 @@ esp_err_t motion_read_pose(uint32_t wait_ticks, motion_pose_read_t *out)
 
     float az_raw = 0.0f, el_raw = 0.0f;
     int64_t t0 = esp_timer_get_time();
-    esp_err_t e = read_axis_raw(ENC_AZ, &az_raw);
+    esp_err_t e = read_axis_once(ENC_AZ, &az_raw);
     out->az_steps = stepper_position(STEPPER_AZ);
     out->el_steps = stepper_position(STEPPER_EL);
-    if (e == ESP_OK) e = read_axis_raw(ENC_EL, &el_raw);
+    if (e == ESP_OK) e = read_axis_once(ENC_EL, &el_raw);
     int64_t t1 = esp_timer_get_time();
     xSemaphoreGive(s_enc_mutex);
     out->window_us = (uint32_t)(t1 - t0);   /* also on failure: how long the bus was ours */

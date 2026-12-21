@@ -151,44 +151,83 @@ uint32_t pose_ring_begin(const pose_ring_t *r, const pose_query_t *q,
                          pose_sample_t *out, uint32_t n);
 
 /*
- * The sampler's manners on the shared encoder bus (pose_sampler.c): after a
- * reading that was no use — a read failed, or the pair took too long to be
- * stamped — it rests before trying again, so that it can never own the bus
- * for more than a small part of the time, whatever the bus is doing.
+ * The sampler's manners on the shared encoder bus (pose_sampler.c), so that
+ * it can never own the bus for more than a small part of the time, whatever
+ * the bus is doing — without paying for the odd slow pair.
  *
- *   - Each such reading costs a rest of POSE_REST_FACTOR times as long as it
- *     held the bus: a pair that took 90 ms in the driver's retries is
- *     followed by 0.9 s off the bus; one that took 270 ms on a dead sensor,
- *     by 2.7 s. The sampler then holds the bus at most 1/11 of the time.
- *   - From the second in a row, the rest is at least a backoff that doubles
- *     from POSE_BACKOFF_FIRST_MS to POSE_BACKOFF_MAX_MS, so a run of quick
- *     failures (a sensor that does not answer) is not retried at full rate.
+ *   - A reading that was no use — a read failed, or the pair took longer than
+ *     the sampler accepts — costs a rest of POSE_REST_FACTOR times as long as
+ *     it held the bus: a pair that spent 90 ms in the driver's retries,
+ *     succeeding in the end or not, is followed by 0.9 s off the bus. From
+ *     the second in a row the rest is at least a backoff that
+ *     doubles from POSE_BACKOFF_FIRST_MS to POSE_BACKOFF_MAX_MS, so a run of
+ *     quick failures is not retried at full rate. Over such readings the
+ *     sampler holds the bus at most 1/11 of the time.
+ *   - A reading that was kept costs no rest by itself. Each is allowed
+ *     1/POSE_SHARE_DIV of the tick period on the bus; what it holds beyond
+ *     that is a debt the quicker ones pay back. Only past POSE_DEBT_MAX_US
+ *     does the sampler rest — POSE_SHARE_DIV times the debt, the time in
+ *     which the allowance pays it off. An odd slow pair, even two at the
+ *     limit, costs nothing; a bus that stays slow gets at most a
+ *     1/POSE_SHARE_DIV share (half), plus one debt's worth of burst. Half, not
+ *     a quarter: at 200 Hz a quarter is 1.25 ms a pair, about what a pair
+ *     costs, and under a scan's network load it costs more — a quarter made
+ *     the sampler pause ~110 ms every ~0.8 s through a whole scan (rig,
+ *     2026-11-19: 172 samples/s while spinning). The other readers wait at
+ *     most one pair for the bus either way.
  *
- * A good reading ends the run; a busy bus (nothing read) neither ends nor
- * extends it.
+ * A kept reading ends a run of bad ones; a busy bus (nothing read) neither
+ * ends nor extends it and costs nothing.
  */
 #define POSE_REST_FACTOR        10
 #define POSE_BACKOFF_FIRST_MS   10
 #define POSE_BACKOFF_MAX_MS     1000
+#define POSE_SHARE_DIV          2
+#define POSE_DEBT_MAX_US        25000
 
 typedef enum {
     POSE_READ_OK,       /* read, quick enough to keep              */
     POSE_READ_BUSY,     /* the bus was taken: nothing read         */
-    POSE_READ_SLOW,     /* read, but the pair took too long        */
+    POSE_READ_SLOW,     /* read, but the pair took too long: dropped */
     POSE_READ_FAILED,   /* a read failed                           */
 } pose_read_t;
 
 typedef struct {
-    uint32_t bad_run;       /* slow or failed readings in a row  */
-    uint32_t backoff_ms;    /* the doubling part, 0 while none   */
+    uint32_t bad_run;       /* slow or failed readings in a row        */
+    uint32_t backoff_ms;    /* the doubling part, 0 while none         */
+    uint32_t debt_us;       /* kept readings' bus time over allowance  */
 } pose_backoff_t;
 
 /**
- * Account for one reading that held the bus `held_us`; returns how many ms
- * to rest before the next one (0: none). A zeroed pose_backoff_t is the
- * starting state.
+ * Account for one reading that held the bus `held_us`, the sampler ticking
+ * every `period_us`; returns how many ms to rest before the next one (0:
+ * none). A zeroed pose_backoff_t is the starting state.
  */
-uint32_t pose_backoff_step(pose_backoff_t *b, pose_read_t r, uint32_t held_us);
+uint32_t pose_backoff_step(pose_backoff_t *b, pose_read_t r, uint32_t held_us, uint32_t period_us);
+
+/*
+ * What the sampler has been doing, for the `stats` of every GET /poses reply:
+ * the phone sees why the log is thin without a serial console. Counts are
+ * since boot. The windows are how long readings held the bus (busy ones hold
+ * nothing): the last one, and the longest in the last 5 to 10 s — two 5 s
+ * buckets, the current one and the one before.
+ */
+#define POSE_STATS_BUCKET_US    5000000
+
+typedef struct {
+    uint32_t ok, slow, failed, busy;    /* readings by outcome          */
+    uint32_t win_last_us;
+    uint32_t win_max_cur_us;            /* longest in the current bucket */
+    uint32_t win_max_prev_us;           /* ... and in the one before     */
+    int64_t  bucket_start_us;
+    uint64_t rest_ms_total;             /* time spent resting            */
+} pose_stats_t;
+
+/** Count one reading made at `now_us`, which held the bus `held_us` and was followed by `rest_ms`. */
+void pose_stats_note(pose_stats_t *st, pose_read_t r, uint32_t held_us, uint32_t rest_ms, int64_t now_us);
+
+/** The longest window of the last 5 to 10 s. */
+uint32_t pose_stats_win_max(const pose_stats_t *st);
 
 /** Record an event; the oldest goes when POSE_EVENTS_LEN are held. */
 void pose_events_push(pose_events_t *e, int64_t t_us, pose_event_kind_t kind, uint8_t value);
@@ -229,7 +268,8 @@ uint32_t pose_select(int64_t first, int64_t last, const pose_query_t *q, uint64_
  *   sample [seq,t_us,az_deg,el_deg,az_steps,el_steps,flags]   (comma-led after the first)
  *   mid   ],"ev":[
  *   event [t_us,"what",value]                                (comma-led after the first)
- *   tail  ],"boot":N,"t3_us":N}
+ *   stats ],"stats":{"ok":N,"slow":N,"failed":N,"busy":N,"win_last_us":N,"win_max_us":N,"rest_ms_total":N}
+ *   tail  ,"boot":N,"t3_us":N}
  *
  * Each writes at most its *_MAX bytes including the terminating NUL — give
  * it at least that much room — and returns the length written.
@@ -238,10 +278,12 @@ uint32_t pose_select(int64_t first, int64_t last, const pose_query_t *q, uint64_
 #define POSE_JSON_SAMPLE_MAX    104
 #define POSE_JSON_MID_MAX       16
 #define POSE_JSON_EVENT_MAX     48
+#define POSE_JSON_STATS_MAX     200
 #define POSE_JSON_TAIL_MAX      64
 
 size_t pose_json_head(char *buf, size_t len, int64_t t2_us, uint32_t hz, int64_t first, int64_t last);
 size_t pose_json_sample(char *buf, size_t len, const pose_sample_t *s, bool first_item);
 size_t pose_json_mid(char *buf, size_t len);
 size_t pose_json_event(char *buf, size_t len, const pose_event_t *e, bool first_item);
+size_t pose_json_stats(char *buf, size_t len, const pose_stats_t *st);
 size_t pose_json_tail(char *buf, size_t len, uint32_t boot, int64_t t3_us);
