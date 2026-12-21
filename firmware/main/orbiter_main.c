@@ -128,32 +128,32 @@ static void carrier_outputs_off(void)
  * access point. A reset before confirmation rolls back too (the bootloader
  * does that).
  *
- * Confirmation and rollback both run on the esp_timer task, so they cannot
- * overlap. The restart behind POST /reboot and POST /wifi runs on a task of
- * its own, 500 ms after the request: the handlers ask for the confirmation
- * before they start that task, and the confirmation timer is due at once, so
- * it comes first.
+ * No esp_timer is involved: task-dispatched esp_timers stopped firing while
+ * the steppers ran on ISR-dispatched ones (stepper.c), and a rollback that
+ * never comes would
+ * leave an unreachable image in place for good. The confirmation runs where
+ * the proof arrives — on httpd, before the response that proved it is
+ * counted, and so before any restart a handler schedules — and the deadline
+ * is watched by app_main's own loop on the FreeRTOS tick. Whichever comes
+ * first wins s_ota_settled; the other then does nothing, so the two cannot
+ * both act.
  */
 #define OTA_CONFIRM_TIMEOUT_S 120
 
-static esp_timer_handle_t s_ota_watchdog;
-static esp_timer_handle_t s_ota_confirm_timer;
-static bool               s_ota_pending;    /* set once in ota_confirm_arm, before any other task runs */
-static atomic_bool        s_ota_settled;    /* confirmed, or the rollback has begun */
+static bool        s_ota_pending;       /* set once in ota_confirm_arm, before any other task runs */
+static int64_t     s_ota_deadline_us;   /* when the rollback is due */
+static atomic_bool s_ota_settled;       /* confirmed, or the rollback has begun */
 
-static void ota_watchdog_cb(void *arg)
+static void ota_rollback(void)
 {
-    (void)arg;
     if (atomic_exchange(&s_ota_settled, true)) return;
     ESP_LOGE(TAG, "OTA image not confirmed in %d s — rolling back", OTA_CONFIRM_TIMEOUT_S);
     esp_ota_mark_app_invalid_rollback_and_reboot();
 }
 
-static void ota_confirm_cb(void *arg)
+static void ota_confirm(void)
 {
-    (void)arg;
     if (atomic_exchange(&s_ota_settled, true)) return;
-    esp_timer_stop(s_ota_watchdog);
     esp_ota_mark_app_valid_cancel_rollback();
     ESP_LOGI(TAG, "OTA image confirmed");
 }
@@ -164,41 +164,36 @@ static void ota_confirm_arm(void)
     if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) != ESP_OK ||
         st != ESP_OTA_IMG_PENDING_VERIFY) return;
 
-    /* A failure here aborts, and the reset rolls the image back. */
-    const esp_timer_create_args_t wd = { .callback = ota_watchdog_cb, .name = "ota_wd" };
-    const esp_timer_create_args_t ok = { .callback = ota_confirm_cb,  .name = "ota_ok" };
-    ESP_ERROR_CHECK(esp_timer_create(&wd, &s_ota_watchdog));
-    ESP_ERROR_CHECK(esp_timer_create(&ok, &s_ota_confirm_timer));
-    ESP_ERROR_CHECK(esp_timer_start_once(s_ota_watchdog, OTA_CONFIRM_TIMEOUT_S * 1000000ULL));
+    s_ota_deadline_us = esp_timer_get_time() + OTA_CONFIRM_TIMEOUT_S * 1000000LL;
     s_ota_pending = true;
     ESP_LOGW(TAG, "new OTA image — confirming once it is reachable");
 }
 
 /*
  * The rig has just proven reachable: confirm a pending image. Safe from any
- * task and cheap when there is nothing to confirm; the work itself is done
- * on the esp_timer task (ota_confirm_cb).
+ * task and cheap when there is nothing to confirm. The confirmation itself —
+ * one write to the OTA data partition, once — runs on the caller's task.
  */
 static void ota_reachable(void)
 {
     if (!s_ota_pending || atomic_load(&s_ota_settled)) return;
-    esp_timer_start_once(s_ota_confirm_timer, 0);   /* refused if already armed: fine */
+    ota_confirm();
 }
 
 /*
- * Runs at the end of app_main. With the station on a network the image is
- * confirmed at once. On the access point it waits: for a request to be
- * answered, or for the station to join after all — or for the watchdog.
+ * Runs at the end of app_main and keeps app_main until the image is settled.
+ * With the station on a network the image is confirmed at once. On the access
+ * point it waits: for a request to be answered, or for the station to join
+ * after all — or for the deadline, which rolls back.
  */
 static void ota_confirm_when_reachable(bool http_up)
 {
     if (!s_ota_pending) return;
-    if (!http_up) {
+    if (!http_up)
         ESP_LOGE(TAG, "new OTA image has no HTTP server — leaving it to the rollback");
-        return;
-    }
     while (!atomic_load(&s_ota_settled)) {
-        if (wifi_mgr_station_connected()) ota_reachable();
+        if (http_up && wifi_mgr_station_connected()) ota_reachable();
+        else if (esp_timer_get_time() >= s_ota_deadline_us) ota_rollback();
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 }

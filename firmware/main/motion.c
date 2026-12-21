@@ -105,12 +105,12 @@ static motion_pos_t    s_pos   = { .az_deg = 0.0f, .el_deg = 0.0f };
  * and the move's end, or the last spin's stop, gives it back. A binary
  * semaphore rather than a mutex, because the spins do not end on the task
  * that started them: POST /spin starts them on httpd, and the control lease
- * running out stops them from the esp_timer task — FreeRTOS asserts when a
+ * running out stops them from the lease's watch task — FreeRTOS asserts when a
  * mutex is given by a task that does not hold it. Nothing ever waits on the
  * gate, so a mutex's priority inheritance never had anything to do.
  */
 static SemaphoreHandle_t s_move_mutex;
-/* Serialises motion_spin and motion_spin_stop, which run on httpd and the esp_timer task. */
+/* Serialises motion_spin and motion_spin_stop, which run on httpd and the lease's watch task. */
 static SemaphoreHandle_t s_spin_api;
 static SemaphoreHandle_t s_enc_mutex;    /* serialises encoder bus access (pose-tick vs move/state) */
 static bool  s_motors_enabled = false;
@@ -578,7 +578,7 @@ static void spin_stop_locked(bool stop_az, bool stop_el)
 /*
  * The two entry points, one at a time. They were only ever called from httpd,
  * which ran them one after the other by itself; the lease expiry now stops the
- * spins from the esp_timer task too, and a reversal on httpd interleaved with
+ * spins from its watch task too, and a reversal on httpd interleaved with
  * that stop could leave an axis turning with its flag cleared and the gate
  * open to a move. Both are quick — no waiting inside — so the lock is held
  * for microseconds.

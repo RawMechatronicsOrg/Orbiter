@@ -16,9 +16,18 @@ CONFIG_HTTPD_WS_SUPPORT=y
 # connected client from a post-handshake callback instead — see log_bus.c.
 CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
 
-# stepper.c uses ESP_TIMER_ISR for jitter-free microstep timing — that
-# enum value is gated behind this Kconfig (default n in ESP-IDF v6).
-CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD=y
+# No esp_timer may use ESP_TIMER_ISR dispatch: in ESP-IDF v6.0.1 an
+# ISR-dispatched esp_timer starves every task-dispatched one while it ticks
+# (the steppers' did, and took the Wi-Fi driver's timers down with ours; see
+# stepper.c). Off, so ESP_TIMER_ISR does not compile. The steppers and the
+# pose log tick on GPTimers instead.
+# CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD is not set
+
+# The GPTimer interrupts (steppers, pose log) run while the flash cache is
+# off — NVS and OTA writes — as the esp_timer interrupt did, so steps do not
+# pause; the GPTimer calls the step ISR makes must then be in IRAM as well.
+CONFIG_GPTIMER_ISR_CACHE_SAFE=y
+CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM=y
 
 # UI polls /state every 250 ms; browsers open 4-6 parallel keep-alive
 # sockets per origin. Default LWIP_MAX_SOCKETS=10 leaves only 7 for httpd

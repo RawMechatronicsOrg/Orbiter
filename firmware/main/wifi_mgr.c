@@ -2,6 +2,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/timers.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -64,7 +65,13 @@ enum { WIFI_MGR_EVENT_TICK };
 #define BIT_AP_UP   BIT1    /* the access point is up */
 
 static EventGroupHandle_t s_bits;
-static esp_timer_handle_t s_tick_timer;
+/*
+ * A FreeRTOS software timer, not an esp_timer: task-dispatched esp_timers
+ * stopped firing while the steppers ran on ISR-dispatched ones (stepper.c),
+ * and this tick is what raises the access point when the network is gone. Its callback only posts
+ * an event, which suits the timer service task.
+ */
+static TimerHandle_t      s_tick_timer;
 static esp_netif_t       *s_sta_netif;
 static esp_netif_t       *s_ap_netif;
 /* Static: these are too large for the event task's stack. */
@@ -254,17 +261,16 @@ static int ap_client_count(wifi_sta_list_t *list)
 
 /* ── Events ─────────────────────────────────────────────────────────────── */
 
-static void tick_timer_cb(void *arg)
+static void tick_timer_cb(TimerHandle_t t)
 {
-    (void)arg;
+    (void)t;
     esp_event_post(WIFI_MGR_EVENT, WIFI_MGR_EVENT_TICK, NULL, 0, 0);
 }
 
 /* Runs for as long as the station has no address. */
 static void tick_start(void)
 {
-    if (!esp_timer_is_active(s_tick_timer))
-        esp_timer_start_periodic(s_tick_timer, TICK_S * 1000000ULL);
+    if (!xTimerIsTimerActive(s_tick_timer)) xTimerStart(s_tick_timer, 0);
 }
 
 static void on_sta_disconnected(void)
@@ -323,7 +329,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         /* The retry budget counts failures to get an address, so it is only
          * refilled here. */
         s_retry_num = 0;
-        esp_timer_stop(s_tick_timer);
+        xTimerStop(s_tick_timer, 0);
         xEventGroupSetBits(s_bits, BIT_STA_UP);
         ap_drop();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
@@ -343,11 +349,8 @@ void wifi_mgr_start(void)
 {
     s_bits = xEventGroupCreate();
 
-    const esp_timer_create_args_t tick_args = {
-        .callback = tick_timer_cb,
-        .name     = "wifi_tick",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&tick_args, &s_tick_timer));
+    s_tick_timer = xTimerCreate("wifi_tick", pdMS_TO_TICKS(TICK_S * 1000), pdTRUE, NULL, tick_timer_cb);
+    if (!s_tick_timer) ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());

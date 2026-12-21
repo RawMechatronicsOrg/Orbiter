@@ -280,7 +280,7 @@ task holding the bus starved the HTTP handlers:
 - **It never waits long for the bus.** One scheduler tick at most; if the bus
   is still busy, that sample is skipped, never made up. Its own time stamp
   makes the gap harmless.
-- **It never catches up.** An esp_timer ticks it (the 100 Hz scheduler tick
+- **It never catches up.** A GPTimer ticks it (the 100 Hz scheduler tick
   cannot time 5 ms), and a tick that arrives while a sample is being taken is
   dropped, so a sampler that falls behind loses rate instead of reading back
   to back.
@@ -318,6 +318,38 @@ gcc -fsanitize=address,undefined -I.. lease_test.c ../lease.c -o lease_test && .
 gcc -fsanitize=address,undefined -I.. pose_log_test.c ../pose_log.c -o pose_log_test && ./pose_log_test
 python route_policy.py
 ```
+### Timers: no ISR-dispatched esp_timer, ever
+
+In ESP-IDF v6.0.1 an esp_timer with `ESP_TIMER_ISR` dispatch starves every
+task-dispatched esp_timer in the system while it ticks: `timer_alarm_handler`
+(`components/esp_timer/src/esp_timer.c`) clears the alarm of the list the
+interrupt was due for and wakes the esp_timer task only if no ISR timer ran
+in the same interrupt, so a task-list alarm that coincides with an ISR timer
+is lost until that list's head changes. The steppers' step generators were
+ISR-dispatched esp_timers until 2026-11-19, and while a stepper ran the pose
+log fell from 204 samples/s to 13 (188 step_hz) and 0 (525 step_hz). The
+IDF's own timers starved the same way — the Wi-Fi driver's, mDNS — and after
+spin tests `/ws/log` sent broken frames, an OTA hung and the rig fell off
+the network until a power cycle.
+
+So:
+
+- The **steppers** generate their edges on GPTimers, one per axis
+  ([`main/stepper.c`](../firmware/main/stepper.c)), at 1 MHz — the same
+  whole-microsecond periods as before, 10 µs at the least. A retune resets
+  the running timer's count and sets the new alarm, so the next edge comes
+  one new period later with the edge state machine untouched; a stop, from
+  any task, stops the timer under the axis's spinlock, and an alarm already
+  pending then makes no edge. The interrupt runs while the flash cache is off
+  (`CONFIG_GPTIMER_ISR_CACHE_SAFE`, `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM`), as
+  the esp_timer interrupt did, so NVS and OTA writes do not pause the steps.
+- The **pose log** ticks on a third GPTimer; the ESP32 has four.
+- The **lease expiry** runs on a task of its own, the **OTA rollback** in
+  `app_main`'s loop, the **Wi-Fi tick** on a FreeRTOS software timer: none
+  on an esp_timer.
+- `CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD` is off in
+  `sdkconfig.defaults`, so `ESP_TIMER_ISR` does not compile. Keep it off.
+
 
 (`cl /fsanitize=address /I.. lease_test.c ..\lease.c` with MSVC, and the same
 for `pose_log_test.c`.) `lease_test` covers claim, renewal, conflict, forced

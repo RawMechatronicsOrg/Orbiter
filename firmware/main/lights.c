@@ -60,8 +60,8 @@ void lights_init(void)
  * video frame with a laser line must come just after the laser's event. Only
  * a change is an event — switching off what is off says nothing about time.
  *
- * Two tasks call them: httpd (POST /light, /laser) and the esp_timer task
- * (the control lease running out switches both off). The pin, the stored
+ * Two tasks call them: httpd (POST /light, /laser) and the lease's watch
+ * task (the control lease running out switches both off, control.c). The pin, the stored
  * state and the event are one step under s_lk, so they cannot come apart —
  * without it an "on" and an "off" interleaved could leave the pin off while
  * the state, the samples' flags and /state said on, and two "off"s could

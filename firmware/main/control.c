@@ -5,13 +5,27 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_timer.h"
 
 static const char *TAG = "control";
 
+/*
+ * The expiry runs on a task of its own, waiting on the FreeRTOS tick — not on
+ * an esp_timer. It was a task-dispatched esp_timer, and those stopped firing
+ * while a stepper spun on its ISR-dispatched esp_timer (an ESP-IDF v6.0.1
+ * flaw, explained in stepper.c, which no longer uses one). So the one moment
+ * the expiry matters most — a phone dead in the middle of a sweep, the table
+ * spinning — was the moment it could not come. The safety stop now depends
+ * on nothing but the scheduler: the task sleeps until the deadline, or until
+ * a claim or release wakes it to look again.
+ */
+#define WATCH_PRIORITY  6       /* above httpd (5): the expiry is a safety stop */
+#define WATCH_STACK     3072    /* on_expired: the spin stop, the outputs, three log lines */
+
 static lease_t            s_lease;
 static SemaphoreHandle_t  s_lock;
-static esp_timer_handle_t s_expiry_timer;
+static TaskHandle_t       s_watch;
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
@@ -20,7 +34,7 @@ static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
  * spins go first — a spin has no end of its own, and a phone that died in the
  * middle of a laser sweep would leave the table turning for good — then the
  * lights and the laser. A move in flight is left to finish: it ends by itself.
- * Called outside the lease lock, on httpd or on the esp_timer task; the spin
+ * Called outside the lease lock, on httpd or on the watch task; the spin
  * stops reach the pose log as events like any other.
  */
 static void on_expired(const lease_info_t *was)
@@ -48,33 +62,44 @@ static bool lock_and_expire(lease_info_t *was)
     return lease_expire(&s_lease, now);
 }
 
-/* (Re)arm the expiry timer for the lease as it stands. Lock held. */
+/* The lease changed: wake the watch task to look at its deadline again. */
 static void arm_timer(void)
 {
-    esp_timer_stop(s_expiry_timer);
-    if (!s_lease.held) return;
-    int64_t left_ms = s_lease.expires_ms - now_ms();
-    if (left_ms < 1) left_ms = 1;
-    esp_timer_start_once(s_expiry_timer, (uint64_t)left_ms * 1000);
+    if (s_watch) xTaskNotifyGive(s_watch);
 }
 
-static void expiry_timer_cb(void *arg)
+static void watch_task(void *arg)
 {
     (void)arg;
-    static lease_info_t was;    /* static: this callback is its only user, and the timer task's stack is small */
-    bool expired = lock_and_expire(&was);
-    /* Fired a touch early, or the lease was renewed while this callback
-     * waited for the lock: wait out what is left. */
-    if (!expired) arm_timer();
-    xSemaphoreGive(s_lock);
-    if (expired) on_expired(&was);
+    for (;;) {
+        /* Until the deadline, rounded up to whole ticks; forever while free. */
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        TickType_t wait = portMAX_DELAY;
+        if (s_lease.held) {
+            int64_t left_ms = s_lease.expires_ms - now_ms();
+            if (left_ms < 1) left_ms = 1;
+            wait = (TickType_t)((left_ms + portTICK_PERIOD_MS - 1) / portTICK_PERIOD_MS);
+        }
+        xSemaphoreGive(s_lock);
+
+        /* A claim or release in between leaves a notification: no wake is lost. */
+        ulTaskNotifyTake(pdTRUE, wait);
+
+        /* Woken early, or renewed meanwhile: not expired, and the loop waits
+         * out what is left. */
+        lease_info_t was;
+        bool expired = lock_and_expire(&was);
+        xSemaphoreGive(s_lock);
+        if (expired) on_expired(&was);
+    }
 }
 
 void control_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
-    const esp_timer_create_args_t args = { .callback = expiry_timer_cb, .name = "lease" };
-    ESP_ERROR_CHECK(esp_timer_create(&args, &s_expiry_timer));
+    /* A failure here aborts at boot, before anyone could claim a lease. */
+    if (xTaskCreate(watch_task, "lease", WATCH_STACK, NULL, WATCH_PRIORITY, &s_watch) != pdPASS)
+        ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
 }
 
 lease_result_t control_claim(const char *owner, const char *label, uint32_t ttl_s, bool force,

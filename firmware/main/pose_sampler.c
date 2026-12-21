@@ -5,6 +5,8 @@
 #include "log_bus.h"
 #include "esp_timer.h"
 #include "esp_random.h"
+#include "esp_attr.h"
+#include "driver/gptimer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
@@ -48,12 +50,20 @@ static const char *TAG = "poses";
  * dropped: its stamp could be off by more than the clock exchange itself
  * (1-3 ms, SWEEP.md).
  *
- * The rate comes from an esp_timer, not vTaskDelay: at the 100 Hz scheduler
- * tick vTaskDelay cannot wait less than 10 ms. Jitter in when the task wakes
- * does not matter — each sample carries the time of its own reads.
+ * The rate comes from a GPTimer, a hardware timer of its own. Not vTaskDelay:
+ * at the 100 Hz scheduler tick it cannot wait less than 10 ms. Not an
+ * esp_timer: a task-dispatched one stopped firing as soon as a stepper ran
+ * faster than it ticked, while the steppers used ISR-dispatched esp_timers
+ * (rig, 2026-11-19: 204 samples/s standing, 13 at 188 step_hz, 0 at 525 —
+ * the ESP-IDF flaw is explained in stepper.c). And never an ISR-dispatched
+ * esp_timer: at 200 Hz it would itself starve every task-dispatched timer,
+ * the IDF's own included. The GPTimer's interrupt only gives the task a
+ * notification. Jitter in when the task wakes does not matter — each sample
+ * carries the time of its own reads.
  */
 #define BUS_WAIT_TICKS      1
 #define WINDOW_MAX_US       4000
+#define PERIOD_US           (1000000u / POSE_HZ)
 #define SLOW_WARN_RUN       10      /* slow pairs in a row before saying so */
 #define SAMPLER_PRIORITY    6
 #define SAMPLER_STACK       4096
@@ -69,10 +79,12 @@ static pose_ring_t        s_ring;
 static pose_events_t      s_events;
 static portMUX_TYPE       s_lk = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t       s_task;
-static esp_timer_handle_t s_timer;
+static gptimer_handle_t   s_timer;
 static uint32_t           s_boot;      /* this boot's id, GET /poses `boot` */
 
-static void tick_cb(void *arg)
+/* The GPTimer's alarm, in interrupt context: wake the sampler, nothing more. */
+static bool IRAM_ATTR tick_isr(gptimer_handle_t timer, const gptimer_alarm_event_data_t *edata,
+                               void *ctx)
 {
     (void)arg;
     xTaskNotifyGive(s_task);
@@ -157,9 +169,24 @@ void pose_sampler_init(void)
         LOGX_EMIT_E(TAG, "pose log task not started — GET /poses will stay empty");
         return;
     }
-    const esp_timer_create_args_t args = { .callback = tick_cb, .name = "pose_log" };
-    if (esp_timer_create(&args, &s_timer) != ESP_OK ||
-        esp_timer_start_periodic(s_timer, 1000000ULL / POSE_HZ) != ESP_OK) {
+    /* 1 MHz count, alarm every PERIOD_US, reloading itself: one tick per period. */
+    const gptimer_config_t tcfg = {
+        .clk_src       = GPTIMER_CLK_SRC_DEFAULT,
+        .direction     = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000,
+    };
+    /* Not const: gptimer_set_alarm_action, in IRAM, wants it in internal RAM, not flash. */
+    gptimer_alarm_config_t alarm = {
+        .alarm_count                = PERIOD_US,
+        .reload_count               = 0,
+        .flags.auto_reload_on_alarm = true,
+    };
+    const gptimer_event_callbacks_t cbs = { .on_alarm = tick_isr };
+    if (gptimer_new_timer(&tcfg, &s_timer) != ESP_OK ||
+        gptimer_register_event_callbacks(s_timer, &cbs, NULL) != ESP_OK ||
+        gptimer_set_alarm_action(s_timer, &alarm) != ESP_OK ||
+        gptimer_enable(s_timer) != ESP_OK ||
+        gptimer_start(s_timer) != ESP_OK) {
         LOGX_EMIT_E(TAG, "pose log timer not started — GET /poses will stay empty");
         return;
     }

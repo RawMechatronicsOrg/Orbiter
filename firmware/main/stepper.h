@@ -59,11 +59,11 @@ esp_err_t stepper_move(stepper_axis_t axis, uint32_t steps,
 /**
  * Change the step rate of an in-progress move without stopping the timer.
  *
- * Unlike `stepper_stop`+`stepper_move`, this just updates the periodic timer's
- * period in place via `esp_timer_restart`. The ISR pulse-edge state machine
- * is undisturbed, no microsteps are missed, no mechanical "stutter" at the
- * boundary. Use this to implement smooth ramp-up / ramp-down inside one
- * continuous `stepper_move`.
+ * Unlike `stepper_stop`+`stepper_move`, this just updates the running step
+ * timer's period in place (the next edge one new period from now). The ISR
+ * pulse-edge state machine is undisturbed, no microsteps are missed, no
+ * mechanical "stutter" at the boundary. Use this to implement smooth ramp-up
+ * / ramp-down inside one continuous `stepper_move`. Safe from any task.
  *
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the axis is idle,
  *         ESP_ERR_INVALID_ARG if step_hz == 0.

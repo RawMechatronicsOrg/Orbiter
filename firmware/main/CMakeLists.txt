@@ -25,5 +25,6 @@ idf_component_register(
         esp_ringbuf
         esp_driver_gpio
         esp_driver_i2c
+        esp_driver_gptimer
         app_update
 )
