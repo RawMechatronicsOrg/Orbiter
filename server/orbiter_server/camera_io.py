@@ -10,6 +10,9 @@ Talks to the phone on `model.camera_url`, which runs one of two apps. Only the
 verification and frees the phone's copy. The contract is the app's
 docs/CAPTURE_API.md. A node that lists `record` in its capabilities also
 films a scan's sweeps (`record_*`, docs/SWEEP.md "Capture node: recording").
+Everything that depends on the wire a node speaks — routes, header and key
+names — is in its adapter class (`CameraStreamerNode`); the functions here
+keep their names and ask `_node` for the adapter of the phone on `camera_url`.
 
 **IP Webcam** (Pavel Khlebovich) — the legacy source, documented endpoints:
 
@@ -63,7 +66,11 @@ def camera_base() -> str | None:
     env default, to match `phone_sensor` / `camera_stream` — otherwise scan
     captures silently become placeholders whenever the URL was set via the UI
     rather than `ORBITER_CAMERA_URL`."""
-    url = model.camera_url
+    return base_of(model.camera_url)
+
+
+def base_of(url: str | None) -> str | None:
+    """`scheme://netloc` of a camera URL, or None when it has none."""
     if not url:
         return None
     try:
@@ -296,7 +303,13 @@ async def set_torch(on: bool) -> None:
         log.warning("torch %s failed: %s", endpoint, exc)
 
 
-# ── CameraStreamer capture node ─────────────────────────────────────────────
+# ── capture nodes ───────────────────────────────────────────────────────────
+#
+# Every request whose route or answer depends on the wire a capture node
+# speaks goes through its adapter (`CameraStreamerNode`): the functions below
+# keep their names and ask `_node` for the adapter of the phone on
+# `camera_url`. What every wire answers alike (`/status`, `/capabilities`,
+# the profile's `state` and `mode`) is read here directly.
 
 #: `POST /shots` returns at "exposed": the HAL queue plus the exposure, well
 #: under a second; the phone waits up to 3 s (longer for long exposures) for
@@ -318,7 +331,9 @@ _PHOTO_ATTEMPTS = 3
 _PHOTO_BACKOFF_S = 0.5
 _LOCK_HINT = "lock it first (camera panel → Lock, or the Lock button on the phone)"
 
-_node_cache: dict[str, tuple[bool, float]] = {}
+#: base -> (the adapter of the capture node there, or False: not a capture
+#: node; when that was last asked).
+_node_cache: dict[str, tuple["CameraStreamerNode | bool", float]] = {}
 _caps_cache: dict[str, tuple[dict[str, Any], float]] = {}
 _shot_counter = iter(range(1, 1 << 62))
 
@@ -386,24 +401,275 @@ def new_shot_id(prefix: str) -> str:
     return f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-{next(_shot_counter)}"
 
 
-def _node_answer(resp: httpx.Response) -> bool | None:
-    """Whether a ``GET /status`` answer comes from a capture node; None when
-    it says neither (a 5xx: something answers, but is failing)."""
+# ── capture node: recording (docs/SWEEP.md, "Capture node: recording") ─────
+#
+# A scan with sweeps films every move between two stops: one recording per
+# scan, opened before the first move, filmed in stretches (`start` / `stop`),
+# closed at the end. Every call answers the recording's state, its files with
+# their sizes and SHA-256, and the `camera` block; a file stays on the node
+# until it is deleted, after the server has stored it.
+
+#: `open` rebuilds the camera session for the encoder and asks the rig for its
+#: pose log; `start` returns once the first frame is in (the node gives up
+#: after 3 s); `close` finishes the film and writes `run.json`.
+_RECORD_OPEN_TIMEOUT_S = 30.0
+_RECORD_TIMEOUT_S = 15.0
+#: A file download: the longest wait for the next piece of it.
+_RECORD_FILE_TIMEOUT_S = 60.0
+_RECORD_PIECE = 1 << 20
+
+
+class RecordError(CameraError):
+    """A recording request the capture node refused or did not answer:
+    ``status`` is its HTTP answer, None when there was none (the request may
+    have been carried out)."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+#: Profile operations the UI may run on the node (`POST /camera/node/{op}`).
+NODE_OPS: dict[str, str] = {
+    "lock": "/lock",        # meter auto 3A once, freeze it as the profile
+    "profile": "/profile",  # patch the profile; `{}` re-locks the saved one
+    "unlock": "/unlock",    # back to auto 3A; the saved profile stays
+}
+
+
+class CameraStreamerNode:
+    """The CameraStreamer capture node's wire (recognised by `GET /status` →
+    `"app": "camerastreamer"`; the contract is the app's docs/CAPTURE_API.md),
+    which EasyScanner's capture service also speaks. One instance serves
+    every node of this wire: each method reads `camera_url` as it runs."""
+
+    #: The MJPEG preview. IP Webcam serves the same route, so a phone that is
+    #: not a capture node is previewed here too.
+    preview_path = "/video"
+    #: The phone's orientation, in IP Webcam's layout and on its route
+    #: (relative to `camera_url`, as IP Webcam's own routes are).
+    tilt_path = "sensors.json"
+    #: The headers a still's and a recording file's SHA-256 come in.
+    shot_sha_header = "X-Shot-Sha256"
+    file_sha_header = "X-File-Sha256"
+
+    # ── what the UI shows ──
+
+    def summary(self, status: dict[str, Any], caps: dict[str, Any] | None) -> dict[str, Any]:
+        """The slow-moving part of the node's ``GET /status`` (no per-frame
+        values, so the model only broadcasts real changes)."""
+        profile = status.get("profile") or {}
+        device = status.get("device") or {}
+        free = status.get("storage_free_bytes")
+        return {
+            "version": status.get("version"),
+            "state": status.get("state"),
+            "mode": status.get("mode"),
+            "settled": status.get("settled"),
+            "settle_issues": status.get("settle_issues") or [],
+            "control_op": status.get("control_op"),
+            "last_error": status.get("last_error"),
+            "camera_id": status.get("camera_id"),
+            "still_size": status.get("still_size"),
+            "sensor_orientation": (caps or {}).get("sensor_orientation"),
+            "profile_fingerprint": status.get("profile_fingerprint"),
+            "profile": {k: profile.get(k) for k in
+                        ("exposure_ns", "iso", "focus_diopters", "wb_mode", "torch")},
+            "shots": status.get("shots") or {},
+            # Rounded to 100 MB: the exact count moves with every file the phone
+            # writes, and each change would rebroadcast the whole summary.
+            "storage_free_bytes": (round(free / 1e8) * 100_000_000
+                                   if isinstance(free, (int, float)) else None),
+            "battery_pct": device.get("battery_pct"),
+            "charging": device.get("charging"),
+            "thermal": device.get("thermal"),
+        }
+
+    def tilt(self, data: dict[str, Any]) -> tuple[Any, Any]:
+        """The latest rotation-vector entry ``[t, [qx, qy, qz, qw, accuracy]]``
+        (the quaternion turns device-frame vectors into the world frame) and
+        the latest accelerometer entry ``[t, [x, y, z]]`` (m/s², device frame)
+        of an answer from `tilt_path`; None for one it has none of."""
+        rv = (data.get("rot_vector") or {}).get("data") or []
+        accel = (data.get("accel") or {}).get("data") or []
+        return (rv[-1] if rv else None), (accel[-1] if accel else None)
+
+    # ── profile ──
+
+    async def control(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Run one of `NODE_OPS` and return the node's answer. Raises
+        `CameraError`."""
+        base = _require_base()
+        try:
+            resp = await _client().post(f"{base}{NODE_OPS[op]}", json=body,
+                                        timeout=_LOCK_TIMEOUT_S)
+        except httpx.HTTPError as exc:
+            raise CameraError(f"phone {op}: {exc!r}") from exc
+        if resp.status_code != 200:
+            raise CameraError(f"phone {op}: HTTP {resp.status_code} {_error(resp)}")
+        return _body(resp)
+
+    # ── stills ──
+
+    async def trigger_shot(self, shot_id: str, meta: dict[str, Any]) -> dict[str, Any]:
+        base = _require_base()
+        try:
+            resp = await _client().post(f"{base}/shots",
+                                        json={"id": shot_id, "meta": meta, "wait": "exposed"},
+                                        timeout=_SHOT_TIMEOUT_S)
+        except httpx.HTTPError as exc:
+            raise ShotError(f"shot {shot_id}: {exc!r}") from exc
+        record = _body(resp)
+        if resp.status_code == 409:
+            raise ShotError(f"shot {shot_id}: the phone camera is not locked — {_LOCK_HINT}",
+                            retryable=False)
+        if resp.status_code not in (200, 201) or record.get("state") == "failed":
+            raise ShotError(f"shot {shot_id}: HTTP {resp.status_code} "
+                            f"{record.get('error') or _error(resp)}",
+                            definitive=record.get("state") == "failed")
+        if record.get("state") not in ("exposed", "stored"):
+            raise ShotError(f"shot {shot_id}: not exposed in time (state {record.get('state')})")
+        return record
+
+    async def fetch_shot(self, shot_id: str) -> tuple[bytes, dict[str, Any]]:
+        base = _require_base()
+        try:
+            client = _client()
+            resp = await client.get(f"{base}/shots/{shot_id}.jpg",
+                                    params={"wait_ms": _FETCH_WAIT_MS}, timeout=_FETCH_TIMEOUT_S)
+            if resp.status_code != 200:
+                raise ShotError(f"fetch {shot_id}: HTTP {resp.status_code} {_error(resp)}",
+                                definitive=resp.status_code in (404, 409))
+            jpeg = resp.content
+            want = resp.headers.get(self.shot_sha_header)
+            if want and hashlib.sha256(jpeg).hexdigest() != want:
+                raise ShotError(f"fetch {shot_id}: sha256 mismatch")
+            record = _body(await client.get(f"{base}/shots/{shot_id}",
+                                            timeout=_CONTROL_TIMEOUT_S))
+        except httpx.HTTPError as exc:
+            raise ShotError(f"fetch {shot_id}: {exc!r}") from exc
+        if record.get("state") == "failed":
+            log.warning("shot %s recovered after a phone-side failure (%s): unverified",
+                        shot_id, record.get("error"))
+        elif record.get("deviations"):
+            log.warning("shot %s was not shot as locked: %s", shot_id,
+                        "; ".join(record["deviations"]))
+        return jpeg, record
+
+    async def release_shot(self, shot_id: str) -> None:
+        try:
+            resp = await _client().delete(f"{_require_base()}/shots/{shot_id}",
+                                          timeout=_CONTROL_TIMEOUT_S)
+            if resp.status_code not in (200, 404):
+                log.warning("shot %s stays on the phone: delete HTTP %d %s",
+                            shot_id, resp.status_code, _error(resp))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("shot %s stays on the phone: %s", shot_id, exc)
+
+    # ── recording ──
+
+    async def record_refusal(self) -> str | None:
+        base = _require_base()
+        try:
+            resp = await _client().get(f"{base}/record/capability-check",
+                                       timeout=_CONTROL_TIMEOUT_S)
+        except httpx.HTTPError:
+            return None
+        return _error(resp) if resp.status_code == 503 else None
+
+    async def _record_post(self, op: str, body: dict[str, Any],
+                           timeout: float) -> dict[str, Any]:
+        base = _require_base()
+        try:
+            resp = await _client().post(f"{base}/record/{op}", json=body, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise RecordError(f"record {op}: {exc!r}") from exc
+        if resp.status_code != 200:
+            raise RecordError(f"record {op}: HTTP {resp.status_code} {_error(resp)}",
+                              resp.status_code)
+        return _body(resp)
+
+    async def record_open(self, rec_id: str, rig: str, film: dict[str, Any]) -> dict[str, Any]:
+        return await self._record_post("open", {"rec_id": rec_id, "rig": rig, **film},
+                                       _RECORD_OPEN_TIMEOUT_S)
+
+    async def record_start(self, rec_id: str) -> dict[str, Any]:
+        return await self._record_post("start", {"rec_id": rec_id}, _RECORD_TIMEOUT_S)
+
+    async def record_stop(self, rec_id: str) -> dict[str, Any]:
+        return await self._record_post("stop", {"rec_id": rec_id}, _RECORD_TIMEOUT_S)
+
+    async def record_close(self, rec_id: str) -> dict[str, Any]:
+        return await self._record_post("close", {"rec_id": rec_id}, _RECORD_OPEN_TIMEOUT_S)
+
+    async def record_status(self, rec_id: str) -> dict[str, Any]:
+        base = _require_base()
+        try:
+            resp = await _client().get(f"{base}/record/{rec_id}", timeout=_RECORD_TIMEOUT_S)
+        except httpx.HTTPError as exc:
+            raise RecordError(f"record {rec_id}: {exc!r}") from exc
+        if resp.status_code != 200:
+            raise RecordError(f"record {rec_id}: HTTP {resp.status_code} {_error(resp)}",
+                              resp.status_code)
+        return _body(resp)
+
+    async def record_fetch(self, rec_id: str, name: str, dest: Path) -> tuple[int, str]:
+        base = _require_base()
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            async with _client().stream("GET", f"{base}/record/{rec_id}/files/{name}",
+                                        timeout=_RECORD_FILE_TIMEOUT_S) as resp:
+                if resp.status_code != 200:
+                    await resp.aread()
+                    raise RecordError(f"fetch {name}: HTTP {resp.status_code} {_error(resp)}",
+                                      resp.status_code)
+                with open(dest, "wb") as out:
+                    async for piece in resp.aiter_bytes(_RECORD_PIECE):
+                        out.write(piece)
+                        digest.update(piece)
+                        size += len(piece)
+                said = resp.headers.get(self.file_sha_header)
+        except httpx.HTTPError as exc:
+            raise RecordError(f"fetch {name}: {exc!r}") from exc
+        sha = digest.hexdigest()
+        if said and said.lower() != sha:
+            raise RecordError(f"fetch {name}: sha256 mismatch with its {self.file_sha_header}")
+        return size, sha
+
+    async def record_delete(self, rec_id: str, name: str) -> bool:
+        try:
+            resp = await _client().delete(f"{_require_base()}/record/{rec_id}/files/{name}",
+                                          timeout=_CONTROL_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("sweep file %s stays on the phone: %s", name, exc)
+            return False
+        if resp.status_code not in (200, 404):
+            log.warning("sweep file %s stays on the phone: delete HTTP %d %s",
+                        name, resp.status_code, _error(resp))
+            return False
+        return True
+
+
+#: The adapter of today's wire — also what is used for a phone that has not
+#: said yet what it speaks.
+CAMERASTREAMER = CameraStreamerNode()
+
+
+def _node_answer(resp: httpx.Response) -> CameraStreamerNode | bool | None:
+    """The adapter for the capture node a ``GET /status`` answer comes from;
+    False when it does not come from a capture node; None when it says
+    neither (a 5xx: something answers, but is failing)."""
     if resp.status_code >= 500:
         return None
-    return resp.status_code == 200 and _body(resp).get("app") == _NODE_APP
+    if resp.status_code == 200 and _body(resp).get("app") == _NODE_APP:
+        return CAMERASTREAMER
+    return False
 
 
-async def is_capture_node() -> bool:
-    """True when ``camera_url`` points at a CameraStreamer capture node.
-
-    Answers are cached per URL for `_NODE_CACHE_S` (`monitor` refreshes them).
-    When the phone does not answer, or answers 5xx, the last answer for the
-    URL stands — a known node stays a node through a WiFi blip, so a shot is
-    never sent down the IP Webcam path; with no answer yet, False."""
-    base = camera_base()
-    if base is None:
-        return False
+async def _wire(base: str) -> CameraStreamerNode | bool:
+    """`is_capture_node`'s answer for ``base``, as the node's adapter (False:
+    not a capture node), with its cache."""
     hit = _node_cache.get(base)
     now = time.monotonic()
     if hit is not None and now - hit[1] < _NODE_CACHE_S:
@@ -412,11 +678,48 @@ async def is_capture_node() -> bool:
         resp = await _client().get(f"{base}/status", timeout=_CONTROL_TIMEOUT_S)
     except Exception:  # noqa: BLE001 — unreachable: nothing new to cache
         return hit[0] if hit else False
-    is_node = _node_answer(resp)
-    if is_node is None:
+    node = _node_answer(resp)
+    if node is None:
         return hit[0] if hit else False
-    _node_cache[base] = (is_node, now)
-    return is_node
+    _node_cache[base] = (node, now)
+    return node
+
+
+async def _node() -> CameraStreamerNode:
+    """The adapter for the phone on `camera_url`: the wire its ``GET /status``
+    named when last asked (however long ago — `monitor` asks every few
+    seconds), asked now when it never was. Today's wire when it never
+    answered as a capture node, and with no camera URL: the operation then
+    fails on that as it always has."""
+    base = camera_base()
+    if base is None:
+        return CAMERASTREAMER
+    if base not in _node_cache:
+        await _wire(base)
+    hit = _node_cache.get(base)
+    return hit[0] if hit is not None and hit[0] else CAMERASTREAMER
+
+
+def cached_node(base: str | None) -> CameraStreamerNode:
+    """The adapter of the capture node last seen at ``base``, without asking
+    the phone: for the preview and the tilt, which are read on connections of
+    their own. Today's wire when none was seen there — its preview and tilt
+    routes are IP Webcam's too."""
+    hit = _node_cache.get(base) if base else None
+    return hit[0] if hit is not None and hit[0] else CAMERASTREAMER
+
+
+async def is_capture_node() -> bool:
+    """True when ``camera_url`` points at a capture node.
+
+    Answers are cached per URL for `_NODE_CACHE_S` (`monitor` refreshes them).
+    When the phone does not answer, or answers 5xx, the last answer for the
+    URL stands — a known node stays a node through a WiFi blip, so a shot is
+    never sent down the IP Webcam path; with no answer yet, False."""
+    base = camera_base()
+    if base is None:
+        return False
+    return bool(await _wire(base))
 
 
 async def require_ready() -> None:
@@ -452,24 +755,7 @@ async def trigger_shot(shot_id: str, meta: dict[str, Any]) -> dict[str, Any]:
     """Shoot ``shot_id`` and return once the frame is exposed — the rig may
     move as soon as this returns. The JPEG stays on the phone until
     `fetch_shot`. Raises `ShotError`."""
-    base = _require_base()
-    try:
-        resp = await _client().post(f"{base}/shots",
-                                    json={"id": shot_id, "meta": meta, "wait": "exposed"},
-                                    timeout=_SHOT_TIMEOUT_S)
-    except httpx.HTTPError as exc:
-        raise ShotError(f"shot {shot_id}: {exc!r}") from exc
-    record = _body(resp)
-    if resp.status_code == 409:
-        raise ShotError(f"shot {shot_id}: the phone camera is not locked — {_LOCK_HINT}",
-                        retryable=False)
-    if resp.status_code not in (200, 201) or record.get("state") == "failed":
-        raise ShotError(f"shot {shot_id}: HTTP {resp.status_code} "
-                        f"{record.get('error') or _error(resp)}",
-                        definitive=record.get("state") == "failed")
-    if record.get("state") not in ("exposed", "stored"):
-        raise ShotError(f"shot {shot_id}: not exposed in time (state {record.get('state')})")
-    return record
+    return await (await _node()).trigger_shot(shot_id, meta)
 
 
 async def fetch_shot(shot_id: str) -> tuple[bytes, dict[str, Any]]:
@@ -477,40 +763,13 @@ async def fetch_shot(shot_id: str) -> tuple[bytes, dict[str, Any]]:
     with its final record (the per-frame verification). The phone keeps its
     copy until `release_shot` — call that once the photo is safely stored.
     Safe to retry. Raises `ShotError`."""
-    base = _require_base()
-    try:
-        client = _client()
-        resp = await client.get(f"{base}/shots/{shot_id}.jpg",
-                                params={"wait_ms": _FETCH_WAIT_MS}, timeout=_FETCH_TIMEOUT_S)
-        if resp.status_code != 200:
-            raise ShotError(f"fetch {shot_id}: HTTP {resp.status_code} {_error(resp)}",
-                            definitive=resp.status_code in (404, 409))
-        jpeg = resp.content
-        want = resp.headers.get("x-shot-sha256")
-        if want and hashlib.sha256(jpeg).hexdigest() != want:
-            raise ShotError(f"fetch {shot_id}: sha256 mismatch")
-        record = _body(await client.get(f"{base}/shots/{shot_id}", timeout=_CONTROL_TIMEOUT_S))
-    except httpx.HTTPError as exc:
-        raise ShotError(f"fetch {shot_id}: {exc!r}") from exc
-    if record.get("state") == "failed":
-        log.warning("shot %s recovered after a phone-side failure (%s): unverified",
-                    shot_id, record.get("error"))
-    elif record.get("deviations"):
-        log.warning("shot %s was not shot as locked: %s", shot_id, "; ".join(record["deviations"]))
-    return jpeg, record
+    return await (await _node()).fetch_shot(shot_id)
 
 
 async def release_shot(shot_id: str) -> None:
     """Free the phone's copy of a stored shot. Best effort: a shot left behind
     only costs phone storage (it shows up in ``GET /shots?state=stored``)."""
-    try:
-        resp = await _client().delete(f"{_require_base()}/shots/{shot_id}",
-                                      timeout=_CONTROL_TIMEOUT_S)
-        if resp.status_code not in (200, 404):
-            log.warning("shot %s stays on the phone: delete HTTP %d %s",
-                        shot_id, resp.status_code, _error(resp))
-    except Exception as exc:  # noqa: BLE001
-        log.warning("shot %s stays on the phone: %s", shot_id, exc)
+    await (await _node()).release_shot(shot_id)
 
 
 def shot_summary(record: dict[str, Any]) -> dict[str, Any]:
@@ -608,32 +867,7 @@ async def capture_preset(is_node: bool) -> str:
 SENSOR_PRESETS = frozenset(f"sensor{deg}" for deg in (0, 90, 180, 270))
 
 
-# ── capture node: recording (docs/SWEEP.md, "Capture node: recording") ─────
-#
-# A scan with sweeps films every move between two stops: one recording per
-# scan, opened before the first move, filmed in stretches (`start` / `stop`),
-# closed at the end. Every call answers the recording's state, its files with
-# their sizes and SHA-256, and the `camera` block; a file stays on the node
-# until it is deleted, after the server has stored it.
-
-#: `open` rebuilds the camera session for the encoder and asks the rig for its
-#: pose log; `start` returns once the first frame is in (the node gives up
-#: after 3 s); `close` finishes the film and writes `run.json`.
-_RECORD_OPEN_TIMEOUT_S = 30.0
-_RECORD_TIMEOUT_S = 15.0
-#: A file download: the longest wait for the next piece of it.
-_RECORD_FILE_TIMEOUT_S = 60.0
-_RECORD_PIECE = 1 << 20
-
-
-class RecordError(CameraError):
-    """A recording request the capture node refused or did not answer:
-    ``status`` is its HTTP answer, None when there was none (the request may
-    have been carried out)."""
-
-    def __init__(self, message: str, status: int | None = None) -> None:
-        super().__init__(message)
-        self.status = status
+# ── capture node: recording ────────────────────────────────────────────────
 
 
 async def record_capabilities() -> dict[str, Any] | None:
@@ -652,25 +886,7 @@ async def record_refusal() -> str | None:
     says: its ``/record`` routes then answer 503 with the reason (a phone
     below Android 13 whose camera clock is not the sensor's). None when it
     does not say (an app that cannot record at all answers 404)."""
-    base = _require_base()
-    try:
-        resp = await _client().get(f"{base}/record/capability-check",
-                                   timeout=_CONTROL_TIMEOUT_S)
-    except httpx.HTTPError:
-        return None
-    return _error(resp) if resp.status_code == 503 else None
-
-
-async def _record_post(op: str, body: dict[str, Any], timeout: float) -> dict[str, Any]:
-    base = _require_base()
-    try:
-        resp = await _client().post(f"{base}/record/{op}", json=body, timeout=timeout)
-    except httpx.HTTPError as exc:
-        raise RecordError(f"record {op}: {exc!r}") from exc
-    if resp.status_code != 200:
-        raise RecordError(f"record {op}: HTTP {resp.status_code} {_error(resp)}",
-                          resp.status_code)
-    return _body(resp)
+    return await (await _node()).record_refusal()
 
 
 async def record_open(rec_id: str, rig: str, film: dict[str, Any]) -> dict[str, Any]:
@@ -681,146 +897,61 @@ async def record_open(rec_id: str, rig: str, film: dict[str, Any]) -> dict[str, 
     answered as it is. Raises `RecordError` — 409 another recording is open,
     no locked profile, a white balance not set by hand, a rig without a pose
     log; 502 the rig does not answer; 503 the camera cannot film."""
-    return await _record_post("open", {"rec_id": rec_id, "rig": rig, **film},
-                              _RECORD_OPEN_TIMEOUT_S)
+    return await (await _node()).record_open(rec_id, rig, film)
 
 
 async def record_start(rec_id: str) -> dict[str, Any]:
     """Film from now on, in a new chunk; returns once the first frame is in."""
-    return await _record_post("start", {"rec_id": rec_id}, _RECORD_TIMEOUT_S)
+    return await (await _node()).record_start(rec_id)
 
 
 async def record_stop(rec_id: str) -> dict[str, Any]:
     """Stop filming at the next frame; the chunk under way gets its name."""
-    return await _record_post("stop", {"rec_id": rec_id}, _RECORD_TIMEOUT_S)
+    return await (await _node()).record_stop(rec_id)
 
 
 async def record_close(rec_id: str) -> dict[str, Any]:
     """End the recording for good (`run.json` written). Idempotent."""
-    return await _record_post("close", {"rec_id": rec_id}, _RECORD_OPEN_TIMEOUT_S)
+    return await (await _node()).record_close(rec_id)
 
 
 async def record_status(rec_id: str) -> dict[str, Any]:
     """``GET /record/{rec_id}``: state, files ``[{name, size, sha256}]``,
     camera, rig. Raises `RecordError`."""
-    base = _require_base()
-    try:
-        resp = await _client().get(f"{base}/record/{rec_id}", timeout=_RECORD_TIMEOUT_S)
-    except httpx.HTTPError as exc:
-        raise RecordError(f"record {rec_id}: {exc!r}") from exc
-    if resp.status_code != 200:
-        raise RecordError(f"record {rec_id}: HTTP {resp.status_code} {_error(resp)}",
-                          resp.status_code)
-    return _body(resp)
+    return await (await _node()).record_status(rec_id)
 
 
 async def record_fetch(rec_id: str, name: str, dest: Path) -> tuple[int, str]:
     """Stream file ``name`` of the recording into ``dest`` and return its size
     and SHA-256 as received. Raises `RecordError` when it does not come, or
-    does not match the ``X-File-Sha256`` it came with; the caller checks it
+    does not match the SHA-256 header it came with; the caller checks it
     against what the node lists before it keeps it."""
-    base = _require_base()
-    digest = hashlib.sha256()
-    size = 0
-    try:
-        async with _client().stream("GET", f"{base}/record/{rec_id}/files/{name}",
-                                    timeout=_RECORD_FILE_TIMEOUT_S) as resp:
-            if resp.status_code != 200:
-                await resp.aread()
-                raise RecordError(f"fetch {name}: HTTP {resp.status_code} {_error(resp)}",
-                                  resp.status_code)
-            with open(dest, "wb") as out:
-                async for piece in resp.aiter_bytes(_RECORD_PIECE):
-                    out.write(piece)
-                    digest.update(piece)
-                    size += len(piece)
-            said = resp.headers.get("x-file-sha256")
-    except httpx.HTTPError as exc:
-        raise RecordError(f"fetch {name}: {exc!r}") from exc
-    sha = digest.hexdigest()
-    if said and said.lower() != sha:
-        raise RecordError(f"fetch {name}: sha256 mismatch with its X-File-Sha256")
-    return size, sha
+    return await (await _node()).record_fetch(rec_id, name, dest)
 
 
 async def record_delete(rec_id: str, name: str) -> bool:
     """Free the node's copy of a file the server has stored. Best effort: a
     file left behind is listed again and deleted on the next pass."""
-    try:
-        resp = await _client().delete(f"{_require_base()}/record/{rec_id}/files/{name}",
-                                      timeout=_CONTROL_TIMEOUT_S)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("sweep file %s stays on the phone: %s", name, exc)
-        return False
-    if resp.status_code not in (200, 404):
-        log.warning("sweep file %s stays on the phone: delete HTTP %d %s",
-                    name, resp.status_code, _error(resp))
-        return False
-    return True
-
-
-#: Profile operations the UI may run on the node (`POST /camera/node/{op}`).
-NODE_OPS: dict[str, str] = {
-    "lock": "/lock",        # meter auto 3A once, freeze it as the profile
-    "profile": "/profile",  # patch the profile; `{}` re-locks the saved one
-    "unlock": "/unlock",    # back to auto 3A; the saved profile stays
-}
+    return await (await _node()).record_delete(rec_id, name)
 
 
 async def node_control(op: str, body: dict[str, Any]) -> dict[str, Any]:
     """Run one of `NODE_OPS` on the capture node and return its answer (the
     apply result). Raises `CameraError`."""
-    path = NODE_OPS.get(op)
-    if path is None:
+    if op not in NODE_OPS:
         raise CameraError(f"unknown capture-node operation {op!r}")
     base = _require_base()
     if not await is_capture_node():
         raise CameraError(f"{base} is not a capture node")
-    try:
-        resp = await _client().post(f"{base}{path}", json=body, timeout=_LOCK_TIMEOUT_S)
-    except httpx.HTTPError as exc:
-        raise CameraError(f"phone {op}: {exc!r}") from exc
-    if resp.status_code != 200:
-        raise CameraError(f"phone {op}: HTTP {resp.status_code} {_error(resp)}")
+    answer = await (await _node()).control(op, body)
     await monitor.refresh()
-    return _body(resp)
+    return answer
 
 
 # ── camera monitor (what the UI shows about the phone) ─────────────────────
 
 #: Status poll cadence (s). `GET /status` is a few kB of JSON.
 _MONITOR_INTERVAL_S = 2.0
-
-
-def _node_summary(status: dict[str, Any], caps: dict[str, Any] | None) -> dict[str, Any]:
-    """The slow-moving part of the node's ``GET /status`` (no per-frame
-    values, so the model only broadcasts real changes)."""
-    profile = status.get("profile") or {}
-    device = status.get("device") or {}
-    free = status.get("storage_free_bytes")
-    return {
-        "version": status.get("version"),
-        "state": status.get("state"),
-        "mode": status.get("mode"),
-        "settled": status.get("settled"),
-        "settle_issues": status.get("settle_issues") or [],
-        "control_op": status.get("control_op"),
-        "last_error": status.get("last_error"),
-        "camera_id": status.get("camera_id"),
-        "still_size": status.get("still_size"),
-        "sensor_orientation": (caps or {}).get("sensor_orientation"),
-        "profile_fingerprint": status.get("profile_fingerprint"),
-        "profile": {k: profile.get(k) for k in
-                    ("exposure_ns", "iso", "focus_diopters", "wb_mode", "torch")},
-        "shots": status.get("shots") or {},
-        # Rounded to 100 MB: the exact count moves with every file the phone
-        # writes, and each change would rebroadcast the whole summary.
-        "storage_free_bytes": (round(free / 1e8) * 100_000_000
-                               if isinstance(free, (int, float)) else None),
-        "battery_pct": device.get("battery_pct"),
-        "charging": device.get("charging"),
-        "thermal": device.get("thermal"),
-    }
 
 
 class CameraMonitor:
@@ -863,13 +994,13 @@ class CameraMonitor:
             resp = await _client().get(f"{base}/status", timeout=_CONTROL_TIMEOUT_S)
         except Exception:  # noqa: BLE001 — unreachable or a malformed URL
             resp = None
-        is_node = None if resp is None else _node_answer(resp)
-        if is_node is None:
+        node = None if resp is None else _node_answer(resp)
+        if node is None:
             model.update(camera_kind="offline", camera_node=None, camera_quarter_turns=turns)
             return
         status = _body(resp)
-        _node_cache[base] = (is_node, time.monotonic())
-        if not is_node:
+        _node_cache[base] = (node, time.monotonic())
+        if not node:
             # Any other HTTP answer on the camera port is taken for IP Webcam.
             model.update(camera_kind="ipwebcam", camera_node=None, camera_quarter_turns=turns)
             return
@@ -881,7 +1012,7 @@ class CameraMonitor:
             turns = get_preset(_sensor_preset(caps)).extra_cw_quarter_turns % 4
         except ShotError:
             caps = None
-        model.update(camera_kind="capture_node", camera_node=_node_summary(status, caps),
+        model.update(camera_kind="capture_node", camera_node=node.summary(status, caps),
                      camera_quarter_turns=turns)
 
 

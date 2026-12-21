@@ -4,8 +4,10 @@ camera phone and publishes the rig-frame elevation estimate
 and the bank about the lens axis (`model.phone_roll_deg`), so the UI can
 show where the lens is actually pointing independent of the encoders.
 
-We poll `{camera_url}/sensors.json` at a few Hz. The endpoint returns a
-rolling buffer; we use the last sample only.
+We poll the phone's tilt route at a few Hz — `{camera_url}/sensors.json` on
+IP Webcam and today's capture node, the route the node's adapter names
+(`camera_io.cached_node`). The endpoint returns a rolling buffer; we use the
+last sample only.
 
 Primary source: **rot_vector** — Android's OS-fused orientation as a unit
 quaternion (gyro + accel + mag). Far steadier than raw accel because the
@@ -44,6 +46,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+import camera_io
 from orbiter_model import model
 
 log = logging.getLogger("orbiter.phone_sensor")
@@ -152,14 +155,14 @@ class PhoneSensor:
           * roll      — bank about the OPTICAL axis (device −Z); the slight
                         bracket tilt. Drives the live frustum bank.
         """
-        url = urljoin(url_base.rstrip("/") + "/", "sensors.json")
+        node = camera_io.cached_node(camera_io.base_of(url_base))
+        url = urljoin(url_base.rstrip("/") + "/", node.tilt_path)
         resp = await client.get(url)
         resp.raise_for_status()
-        data = resp.json()
+        rot, accel = node.tilt(resp.json())
 
-        rv = (data.get("rot_vector") or {}).get("data") or []
-        if rv:
-            _ts, sample = rv[-1]
+        if rot is not None:
+            _ts, sample = rot
             # IP Webcam layout: [qx, qy, qz, qw, accuracy]. The first 4 are
             # a unit quaternion rotating device-frame → world-frame.
             if isinstance(sample, (list, tuple)) and len(sample) >= 4:
@@ -183,10 +186,9 @@ class PhoneSensor:
 
         # Fallback: raw accel. accel/|A| = world-up in device frame
         # (third row of R). lens_pitch uses az; roll uses ay.
-        accel = (data.get("accel") or {}).get("data") or []
-        if not accel:
+        if accel is None:
             raise RuntimeError("no rot_vector and no accel samples")
-        _ts, sample = accel[-1]
+        _ts, sample = accel
         if not isinstance(sample, (list, tuple)) or len(sample) < 3:
             raise RuntimeError(f"malformed accel sample: {sample!r}")
         ax, ay, az = float(sample[0]), float(sample[1]), float(sample[2])

@@ -1,11 +1,13 @@
 """MJPEG live-frame reader for the phone camera.
 
 Companion to `camera_io.py` (the still-image client). This module opens a
-long-lived `/video` connection and keeps the LATEST decoded JPEG frame in
+long-lived MJPEG connection and keeps the LATEST decoded JPEG frame in
 memory, dropping older frames whenever a new one arrives. Both phone apps
-serve it — IP Webcam, and the CameraStreamer capture node (its analysis
-stream, sensor-native, the same field of view as the stills) — next to the
-stills, so preview and shots run concurrently.
+serve it — IP Webcam, and the capture node (its analysis stream,
+sensor-native, the same field of view as the stills) — next to the stills,
+so preview and shots run concurrently. The route is the one the node's
+adapter names (`camera_io.cached_node`): `/video` on IP Webcam and today's
+wire.
 
 Consumer: `routes/stream.py::camera_mjpeg` — proxies the latest frame as
 a re-multiplexed MJPEG stream to the UI hover preview.
@@ -19,19 +21,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from urllib.parse import urlparse
 
 import httpx
 
+import camera_io
 from orbiter_model import model
 
 log = logging.getLogger("orbiter.camera_stream")
 
 # Stream URL derivation: take the scheme+netloc of `model.camera_url` (the
 # live, UI-editable camera address — the SAME source `phone_sensor` uses),
-# append `/video`. The IP-Webcam app serves MJPEG on /video as
-# multipart/x-mixed-replace.
-_STREAM_PATH = "/video"
+# append the preview route of the wire the phone speaks. The IP-Webcam app
+# serves MJPEG on /video as multipart/x-mixed-replace.
 
 # Re-connect backoff (s). Capped so we don't hammer the phone if it's
 # rebooting / out of range, but small enough to recover within a second
@@ -75,22 +76,17 @@ def stream_url() -> str | None:
     """Derive the MJPEG stream URL from `model.camera_url`.
 
     `model.camera_url` is the live, UI-editable camera address (e.g.
-    `http://<phone-ip>:<port>/`); we strip the path and append `/video`.
+    `http://<phone-ip>:<port>/`); we strip the path and append the preview
+    route (`/video` on IP Webcam and today's capture node).
     Returns None when the camera URL isn't configured. This MUST read the
     model (not the static `settings.camera_url` env default) or the video
     preview and the phone-sensor IMU disagree about whether the camera is
     online — the bug this fixes: env unset, but model URL set via the UI.
     """
-    base = model.camera_url
-    if not base:
+    base = camera_io.base_of(model.camera_url)
+    if base is None:
         return None
-    try:
-        p = urlparse(base)
-    except Exception:  # noqa: BLE001
-        return None
-    if not p.scheme or not p.netloc:
-        return None
-    return f"{p.scheme}://{p.netloc}{_STREAM_PATH}"
+    return f"{base}{camera_io.cached_node(base).preview_path}"
 
 
 class CameraStreamReader:

@@ -245,7 +245,7 @@ class ModelState:
     # The phone camera as `camera_io.monitor` last saw it (not persisted):
     #   * camera_kind — none (no URL) | offline | ipwebcam | capture_node,
     #   * camera_node — the capture node's state, mode (locked / metering),
-    #     profile and shots on the phone (`camera_io._node_summary`); None
+    #     profile and shots on the phone (its adapter's `summary`); None
     #     unless camera_kind is capture_node,
     #   * camera_quarter_turns — clockwise quarter-turns the capture pipeline
     #     applies to this camera's frames; the live preview turns the same.
