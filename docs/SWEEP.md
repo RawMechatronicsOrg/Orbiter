@@ -567,7 +567,7 @@ either.
 | `GET /status` says | Adapter | What it is |
 |---|---|---|
 | `"app": "camerastreamer"` | `CameraStreamerNode` | Today's wire: the CameraStreamer app, and EasyScanner up to its hosted mode (it adds `"vendor": "easyscanner"`). Everything above in this section is this wire |
-| `"protocol": "easyscanner.hosted"`, `"protocol_version": 1` | `EasyScannerNode` | EasyScanner's hosted mode. The protocol is the app's own: its `docs/HOSTED.md` (protocol and its "Changes from today's wire" table) |
+| `"protocol": "easyscanner.hosted"`, `"protocol_version": 1` | `EasyScannerNode` | EasyScanner's hosted mode. The protocol is the app's own: its `docs/HOSTED.md` (protocol and its "Changes from the wire before version 1" table) |
 | `"app": "easyscanner"` in another protocol or version | `RefusedNode` | A capture node, never taken for IP Webcam: every operation, and the scan, is refused with that reason |
 | anything else that answers | — | IP Webcam |
 
@@ -608,6 +608,19 @@ After the last files are fetched:
   node's `clock_NNNN.jsonl` and the server's log stay beside it. Exchanges of
   a boot the server has no sample of get a file of their own at the end
   (processing drops an epoch without samples).
+
+  The join is skipped, and the raw files kept, when the server's log thread
+  had not stopped by then (its file is not named yet: a join now would write
+  the exchanges alone, and a later one is refused once `rig_*.jsonl` exist)
+  and when two epochs of the server's log have the same `boot` (no boot from
+  an old firmware, or a rig that flaps), since an exchange names only its
+  boot. The server says so in the scan's `rig_merge.error`. A scan folder
+  left that way is joined by hand, from the server's folder:
+  `python -m orbiter_server.rig_log merge <scan folder>` (it needs the
+  scan's `sweep/clock_*.jsonl`, uses `sweep/rig_server_0001.jsonl` when
+  there is one, and writes nothing when `rig_*.jsonl` exist already).
+  `rig_server_0001.jsonl` is never uploaded to ScanLab: it stays on the
+  server, and the joined `rig_NNNN.jsonl` carries its samples.
 
 A recording's IMU files (`imu_NNNN.bin`, only when asked for with
 `imu_hz`, which the server does not send yet) are fetched and freed like the

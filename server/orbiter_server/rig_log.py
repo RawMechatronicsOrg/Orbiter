@@ -115,6 +115,11 @@ class RigLog:
                             timeout_s, self.folder / _SPOOL)
         return self.figures()
 
+    @property
+    def running(self) -> bool:
+        """Whether the thread is still polling (a `stop` that timed out)."""
+        return self._thread is not None and self._thread.is_alive()
+
     def figures(self) -> dict[str, Any]:
         return {"file": self.file, "address": self.base_url, "polls": self.polls,
                 "failed": self.failed, "samples": self.samples, "events": self.events,
@@ -178,6 +183,7 @@ class RigLog:
             return False
         boot, t2 = reply.get("boot"), _int(reply.get("t2_us"))
         first, last = _int(reply.get("first")), _int(reply.get("last"))
+        before = self._after
         if self._epoch_open and self._new_clock(boot, t2, last):
             # Another clock: what this page holds was cut at an `after` of the
             # old one. Start the new epoch and ask again from its oldest.
@@ -209,7 +215,10 @@ class RigLog:
             out.write(_line({"k": "ev", "t_us": ev[0], "what": ev[1], "v": ev[2]}))
             self.events += 1
         out.flush()
-        return last is not None and self._after is not None and last > self._after
+        # Only a page that added something: a reply that held nothing new
+        # (filtered samples, an `after` it ignores) must not be asked again at once.
+        return (last is not None and self._after is not None
+                and self._after != before and last > self._after)
 
     def _new_clock(self, boot: Any, t2: int | None, last: int | None) -> bool:
         """Whether the rig restarted since the last page: another `boot`,
@@ -262,6 +271,7 @@ class _Parts:
         self.written: list[str] = []
         self._out: Any = None
         self._boot: Any = None
+        self._name = ""
 
     def begin(self, boot: Any) -> None:
         self.end()
@@ -286,11 +296,15 @@ class _Parts:
         self.written.append(self._name)
 
     def drop(self) -> None:
-        """After a failure: no half-written file is left."""
+        """After a failure: nothing of this call is left, no half-written
+        file and none of the finished ones, so a retry can write them again."""
         out, self._out = self._out, None
         if out is not None:
             out.close()
             (self.folder / f".{self._name}.part").unlink(missing_ok=True)
+        for name in self.written:
+            (self.folder / name).unlink(missing_ok=True)
+        self.written = []
 
 
 def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[str, Any]:
@@ -308,6 +322,17 @@ def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[
     that logs the rig itself). Returns what was written."""
     if any(_RIG_FILE.fullmatch(p.name) for p in folder.iterdir()):
         return {"files": [], "error": "the folder has rig_NNNN.jsonl files already"}
+    path = folder / server_log if server_log else None
+    if path is not None and path.is_file():
+        boots = [r.get("boot") for r in _read_lines(path) if r.get("k") == "epoch"]
+        if len(set(map(repr, boots))) < len(boots):
+            # Exchanges name their boot: with one boot shared by two epochs (no
+            # boot from an old firmware, or a rig that flaps) they cannot be told apart.
+            log.warning("%s: two epochs of one boot (%s): the exchanges cannot be assigned, "
+                        "the raw files are kept", folder, boots)
+            return {"files": [], "error": "two epochs of the log have the same boot; the "
+                    "clock and server files are kept as they are (python -m "
+                    "orbiter_server.rig_log merge <scan folder> after fixing the log)"}
     exchanges: dict[Any, list[dict[str, Any]]] = {}
     count = 0
     for name in sorted(clock_files):
@@ -322,7 +347,6 @@ def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[
     pending: list[dict[str, Any]] = []      # this epoch's exchanges not written yet
     at = 0
     try:
-        path = folder / server_log if server_log else None
         for record in _read_lines(path) if path is not None and path.is_file() else ():
             k = record.get("k")
             if k == "epoch":
@@ -352,3 +376,27 @@ def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[
         raise
     return {"files": parts.written, "exchanges": count, "samples": samples,
             "epochs": len(parts.written), "error": None}
+
+
+def merge_scan(scan_folder: Path) -> dict[str, Any]:
+    """`merge` for a scan folder left unmerged (the log thread had not
+    finished, or the server stopped first): its `sweep/clock_*.jsonl` with
+    `sweep/rig_server_0001.jsonl`, when there is no `rig_*.jsonl` yet."""
+    sweep = scan_folder / "sweep"
+    if not sweep.is_dir():
+        return {"files": [], "error": f"{sweep} is not a folder"}
+    clocks = sorted(p.name for p in sweep.iterdir() if re.fullmatch(r"clock_[0-9]{4,6}\.jsonl", p.name))
+    if not clocks:
+        return {"files": [], "error": "no clock_NNNN.jsonl in the folder"}
+    server_log = SERVER_LOG if (sweep / SERVER_LOG).is_file() else None
+    return merge(sweep, clocks, server_log)
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) != 3 or sys.argv[1] != "merge":
+        sys.exit("usage: python -m orbiter_server.rig_log merge <scan folder>")
+    result = merge_scan(Path(sys.argv[2]))
+    print(json.dumps(result))
+    sys.exit(1 if result.get("error") else 0)

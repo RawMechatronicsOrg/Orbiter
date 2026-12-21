@@ -163,6 +163,28 @@ def test_a_reboot_starts_another_epoch_from_its_oldest_sample(
     assert log.epochs == 2
 
 
+def test_a_page_that_adds_nothing_is_not_asked_again_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The rig says it holds up to 100 but gives nothing new (filtered samples,
+    # or a reply that ignores `after`): the thread waits its pause.
+    def reply(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"t2_us": 5, "hz": 200, "first": 0, "last": 100,
+                                         "s": [], "ev": [], "boot": 1})
+
+    serve(monkeypatch, reply)
+    log = rig_log.RigLog(RIG, tmp_path)
+    with rig_log.open_client(RIG) as client, open(tmp_path / "log.jsonl", "w") as out:
+        assert log._poll(client, out) is False
+    # ... and one that did add samples below `last` is asked again
+    poses = PoseLog()
+    poses.add(300)
+    serve(monkeypatch, poses)
+    log = rig_log.RigLog(RIG, tmp_path)
+    with rig_log.open_client(RIG) as client, open(tmp_path / "log.jsonl", "w") as out:
+        assert log._poll(client, out) is True
+
+
 def test_the_thread_names_its_file_at_the_stop_and_takes_the_last_samples(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -296,6 +318,51 @@ def test_exchanges_of_a_boot_without_samples_and_a_node_s_own_log(tmp_path: Path
     assert again["files"] == [] and "already" in again["error"]
 
 
+def test_two_epochs_of_one_boot_are_not_merged_and_the_raw_files_stay(tmp_path: Path) -> None:
+    folder = tmp_path / "sweep"
+    folder.mkdir()
+    write_lines(folder / "clock_0001.jsonl", [exchange(5_000_000_000, 100, None)])
+    server = []
+    for _ in range(2):                      # an old firmware: no boot, two epochs
+        server += [{"k": "epoch", "boot": None, "hz": 200, "t2_us": 1},
+                   {"k": "s", "seq": 0, "t_us": 1000, "az": 0.0, "el": 0.0,
+                    "az_steps": 0, "el_steps": 0, "f": 0}]
+    write_lines(folder / rig_log.SERVER_LOG, server)
+    result = rig_log.merge(folder, ["clock_0001.jsonl"], rig_log.SERVER_LOG)
+    assert result["files"] == [] and "same boot" in result["error"]
+    assert sorted(p.name for p in folder.iterdir()) == ["clock_0001.jsonl", rig_log.SERVER_LOG]
+
+
+def test_a_failed_merge_leaves_no_file_so_a_retry_can_write_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "sweep"
+    two_boot_folder(folder)
+    write = rig_log._Parts.write
+
+    def failing(self: Any, record: dict) -> None:
+        if self.written:                     # the first file is complete: fail in the second
+            raise OSError("disk full")
+        write(self, record)
+
+    monkeypatch.setattr(rig_log._Parts, "write", failing)
+    with pytest.raises(OSError):
+        rig_log.merge(folder, ["clock_0001.jsonl", "clock_0002.jsonl"], rig_log.SERVER_LOG)
+    assert not [p for p in folder.iterdir() if p.name.startswith(("rig_0", "."))]
+    monkeypatch.undo()
+    again = rig_log.merge(folder, ["clock_0001.jsonl", "clock_0002.jsonl"], rig_log.SERVER_LOG)
+    assert again["files"] == ["rig_0001.jsonl", "rig_0002.jsonl"]
+
+
+def test_the_cli_merges_a_scan_folder_left_unmerged(tmp_path: Path) -> None:
+    two_boot_folder(tmp_path / "sweep")
+    result = rig_log.merge_scan(tmp_path)
+    assert result["files"] == ["rig_0001.jsonl", "rig_0002.jsonl"] and result["error"] is None
+    # once rig files exist it is refused, as `merge` is
+    assert "already" in rig_log.merge_scan(tmp_path)["error"]
+    assert "not a folder" in rig_log.merge_scan(tmp_path / "nowhere")["error"]
+
+
 # ── a scan with sweeps ───────────────────────────────────────────────────
 
 
@@ -383,6 +450,20 @@ def test_with_a_node_that_logs_only_its_clock_the_logs_are_joined(
                                    "samples": record["rig_log"]["samples"], "epochs": 1,
                                    "error": None}
     assert "clock_0001.jsonl" in [f["name"] for f in record["files"]]
+
+
+def test_the_join_waits_for_a_log_thread_that_has_not_stopped(
+    bench: Bench, posed: LivePoses, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    node = ClockNode(bench.rig.timeline, posed)
+    transport = httpx.MockTransport(node.handler)
+    monkeypatch.setattr(camera_io, "_client", lambda: httpx.AsyncClient(transport=transport))
+    monkeypatch.setattr(rig_log.RigLog, "running", property(lambda self: True))
+    bench.node = node
+    run(scan(bench, with_sweeps()))
+    folder = bench.storage_dir / "scans" / model.current_scan_id / "sweep"
+    assert not [p for p in folder.iterdir() if p.name.startswith("rig_0")]
+    assert "had not stopped" in bench.record["rig_merge"]["error"]
 
 
 def test_a_rig_without_a_pose_log_is_not_polled(bench: Bench) -> None:  # noqa: F811

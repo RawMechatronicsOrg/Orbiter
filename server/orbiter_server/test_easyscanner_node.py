@@ -728,6 +728,16 @@ def test_the_app_s_calibration_holds_only_near_the_focus_of_the_still() -> None:
     assert calibration.starting_camera((2560, 1920), {}, no_focus)[1]["source"] == "capture_node"
 
 
+def test_an_old_wire_calibration_is_used_whatever_the_focus_of_the_still() -> None:
+    # CameraStreamer: a shot record with frame.focus_diopters, capabilities in the old form
+    k = [[3000.0, 0.0, 1280.0], [0.0, 3000.0, 960.0], [0.0, 0.0, 1.0]]
+    caps = {"intrinsics": {"K": k, "image_size": [2560, 1920]}}
+    record = {"frame": {"focus_diopters": 3.0}}
+    camera, info = calibration.starting_camera((2560, 1920), record, caps)
+    assert info["source"] == "capture_node"
+    assert camera.fx == pytest.approx(3000.0)
+
+
 def test_the_clock_and_imu_files_are_in_the_inventory_and_the_upload(tmp_path: Path) -> None:
     import scanlab_upload
     import session_store
@@ -736,8 +746,9 @@ def test_the_clock_and_imu_files_are_in_the_inventory_and_the_upload(tmp_path: P
     sweep.mkdir()
     for name in ("video_0001.mp4", "clock_0001.jsonl", "imu_0001.bin", "run.json", "other.txt"):
         (sweep / name).write_bytes(b"x")
-    assert set(session_store._sweep_files(tmp_path)) == {
-        "video_0001.mp4", "clock_0001.jsonl", "imu_0001.bin", "run.json"}
+    # the host API's listing keeps to the names its own validator accepts
+    assert set(session_store._sweep_files(tmp_path)) == {"video_0001.mp4", "run.json"}
+    assert session_store._NODE_FILE.fullmatch("clock_0001.jsonl")
     assert scanlab_upload.SWEEP_FILE.fullmatch("clock_0002.jsonl")
     assert scanlab_upload.SWEEP_FILE.fullmatch("imu_0001.bin")
 

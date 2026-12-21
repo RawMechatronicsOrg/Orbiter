@@ -1420,6 +1420,14 @@ class _Film:
         clocks = [n for n in files.stored if n.startswith("clock_")]
         if not clocks or any(n.startswith("rig_") for n in files.stored):
             return
+        if self.rig_log is not None and self.rig_log.running:
+            # Its file is not named yet: a join now would write the exchanges alone,
+            # and a later one is refused once rig files exist.
+            self.rig_merge = {"files": [], "error": "the server's rig log had not stopped"}
+            _ui_log("E", f"recording {self.rec_id}: the server's rig log had not stopped, so "
+                         "the clock exchanges were not joined — run `python -m "
+                         "orbiter_server.rig_log merge <scan folder>` once it has")
+            return
         server_log = self.rig_log.file if self.rig_log is not None else None
         try:
             self.rig_merge = await asyncio.to_thread(rig_log.merge, files.folder, clocks,
