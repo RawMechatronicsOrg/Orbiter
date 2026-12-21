@@ -293,6 +293,14 @@ def _local_linear(t: np.ndarray, y: np.ndarray, tq: np.ndarray, half: float) -> 
     return out
 
 
+def _not_spikes(y: np.ndarray, k: int = 9, tol: float = 0.5) -> np.ndarray:
+    """False where a sample is off the running median of `k` by more than `tol`."""
+    if y.size < k:
+        return np.ones(y.size, bool)
+    from scipy.ndimage import median_filter
+    return np.abs(y - median_filter(y, size=k, mode="nearest")) <= tol
+
+
 @dataclass
 class Track:
     """The machine's angles over ESP time, smoothed."""
@@ -324,6 +332,14 @@ class Track:
         inc[1:] = np.diff(t) > 0
         t, az, el, fl = t[inc], az[inc], el[inc], fl[inc]
         az = np.degrees(np.unwrap(np.radians(az)))
+        # The rig's pose log reads each encoder once per sample (no median on the
+        # rig: it made the sampler too slow), so a single bad I2C read shows here as
+        # one sample far off its neighbours; it would pull a local line by its
+        # share of the window. Off the running median of 9 by more than half a
+        # degree — a turn at 33 deg/s moves 1.5 deg over those 9 samples, and a
+        # median follows that — it is dropped.
+        good = _not_spikes(az) & _not_spikes(el)
+        t, az, el, fl = t[good], az[good], el[good], fl[good]
         tr = cls(t, az, el, fl, half_s)
         # one evaluation on a 1 ms grid, then linear interpolation per pixel
         tr._grid = np.arange(t[0], t[-1] + 1.0, 1000.0)
@@ -837,21 +853,23 @@ def plane_from_table(px: np.ndarray, az: np.ndarray, el: np.ndarray, cam: Camera
     A tile pixel's ray meets its tile (posed in the map by the calibration,
     placed in the camera by the machine) at a point of the laser plane. One
     ring gives only a LINE of such points — within a ring the table does not
-    move in the camera — so the plane needs two rings or more. The pixels of
-    each ring's table stripe are picked by `table_stripe_mask` first, because
-    the ray of an object pixel standing over a tile meets that tile too, and
-    those points share the tile's plane, not the laser's."""
+    move in the camera — so the plane needs two rings or more.
+
+    Two filters pick each ring's table stripe. First only the pixels whose
+    ray meets a tile: the laser past the table — on a wall behind it, on the
+    room — also stands still in the camera through a ring and is often the
+    longest straight line in it, so the line search would take it for the
+    table (rig, 2026-11-19: the wall's stripe won the 30 deg ring, which kept
+    no tile pixel). Then `table_stripe_mask` among those, because the ray of
+    an object pixel standing over a tile meets that tile too, and those
+    points share the tile's plane, not the laser's."""
     ring = ring_labels(el, rings)
-    mask = table_stripe_mask(cam.rays(px)[:, :2], ring)
-    hits_all, ring_all = [], []
-    idx = np.nonzero(mask)[0]
-    for s, rays, R, t in posed_batches(px[idx], az[idx], el[idx], cam, model, correction=correction):
-        hits = surface_hits(rays, R, t, tiles)
-        ok = np.all(np.isfinite(hits), axis=1)
-        hits_all.append(hits[ok])
-        ring_all.append(ring[idx[s]][ok])
-    hits = np.concatenate(hits_all) if hits_all else np.zeros((0, 3))
-    rr = np.concatenate(ring_all) if ring_all else np.zeros(0, np.int64)
+    hits = np.full((len(px), 3), np.nan)
+    for s, rays, R, t in posed_batches(px, az, el, cam, model, correction=correction):
+        hits[s] = surface_hits(rays, R, t, tiles)
+    idx = np.nonzero(np.all(np.isfinite(hits), axis=1) & (ring >= 0))[0]
+    mask = table_stripe_mask(cam.rays(px[idx])[:, :2], ring[idx])
+    hits, rr = hits[idx[mask]], ring[idx[mask]]
     counts = {int(r): int(np.count_nonzero(rr == r)) for r in np.unique(rr)}
     if sum(1 for c in counts.values() if c >= 100) < 2:
         raise ValueError("the laser plane cannot be solved from one ring of tile stripe "

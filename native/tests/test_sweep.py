@@ -94,6 +94,24 @@ def test_track_smooths_the_encoder_staircase():
     assert np.all(np.isnan(a))
 
 
+def test_track_drops_single_bad_reads():
+    """The rig reads each encoder once per sample: a bad I2C read is one wild sample."""
+    rng = np.random.default_rng(8)
+    t = np.arange(0, 10e6, 5000.0)
+    lsb = 360.0 / 4096
+    az = np.round((20.0 + 3.0 * t / 1e6) / lsb) * lsb
+    el = np.full(t.size, 35.0)
+    bad = rng.choice(np.arange(50, t.size - 50), 40, replace=False)
+    az[bad[:20]] += rng.choice([-1, 1], 20) * rng.uniform(5, 90, 20)
+    el[bad[20:]] += rng.uniform(3, 40, 20)
+    tr = sw.Track.from_samples([{"seq": i, "t_us": float(a), "az": float(b), "el": float(c), "f": 3}
+                                for i, (a, b, c) in enumerate(zip(t, az, el))])
+    q = np.linspace(0.5e6, 9.5e6, 300)
+    got_az, got_el = tr.angles(q)
+    assert np.max(np.abs(got_az - (20.0 + 3.0 * q / 1e6))) < 0.03
+    assert np.max(np.abs(got_el - 35.0)) < 0.01
+
+
 # ── stripe ──────────────────────────────────────────────────────────────────
 
 def _line_image(h=300, w=400, row0=150.3, slope=0.05, sigma=6.0, amp=200.0,
@@ -335,6 +353,39 @@ def test_plane_solved_from_the_table(scene):
     assert math.degrees(math.acos(min(1.0, abs(got.n @ plane.n)))) < 0.05
     assert abs(got.d - plane.d) < 0.1
     assert got.rms_mm < 0.1
+
+
+def test_plane_ignores_the_stripe_past_the_table(scene):
+    """The laser on a wall behind the table stands still in the camera through
+    a ring, as the table's stripe does, and is longer: it must not be taken
+    for the table (rig, 2026-11-19, the 30 deg ring)."""
+    model, cam, plane = scene[:3]
+    px, az, el, _ = _reconstruct(scene)
+    W, H = cam.size
+    cols = np.arange(0.0, W, 1.0)
+    wall_px, wall_az, wall_el = [], [], []
+    for el_r, _, _ in RINGS:
+        on = np.abs(el - el_r) < 1
+        a = az[on]
+        # a straight image row whose rays miss the table at every pose of the ring
+        for v in np.arange(2.0, H / 2, 4.0):
+            row = np.stack([cols, np.full(W, v)], 1)
+            k = np.linspace(0, a.size - 1, 8).astype(int)
+            R, t = model.cameras_from_map(np.repeat(a[k], W), np.full(W * k.size, el_r))
+            if np.all(np.isnan(sw.surface_hits(cam.rays(np.tile(row, (k.size, 1))), R, t, TABLE))):
+                break
+        else:
+            pytest.skip("no image row misses the table")
+        n = 4 * int(np.count_nonzero(on))                     # far more pixels than the ring's whole stripe
+        pick = np.random.default_rng(3).choice(W, n)
+        wall_px.append(row[pick])
+        wall_az.append(np.random.default_rng(4).choice(a, n))
+        wall_el.append(np.full(n, el_r))
+    got = sw.plane_from_table(np.concatenate([px, *wall_px]), np.concatenate([az, *wall_az]),
+                              np.concatenate([el, *wall_el]), cam, model, [r[0] for r in RINGS], TABLE,
+                              tol_mm=0.3)
+    assert math.degrees(math.acos(min(1.0, abs(got.n @ plane.n)))) < 0.05
+    assert abs(got.d - plane.d) < 0.1
 
 
 def test_plane_from_one_ring_is_refused(scene):
