@@ -15,12 +15,18 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from geom.pose import GeomParams, MountTransform, camera_pose_at, turntable_split_at
+from geom.pose import (
+    ArmCorrection,
+    GeomParams,
+    MountTransform,
+    camera_pose_at,
+    turntable_split_at,
+)
 from geom.transforms import RX180, quat_to_matrix
 from sfm_export import build_rig
 
 # A calibrated chain with every correction switched on: an eccentric AZ axis,
-# a tilted / offset EL axis, an EL scale and AZ harmonics.
+# a tilted / offset EL axis, an EL scale, AZ harmonics and the arm's correction.
 _GEOM = GeomParams(
     extrinsic=MountTransform(t=(212.0, 3.0, 17.0), rvec=(1.37, -1.39, -1.15)),
     arm_radius=212.0,
@@ -29,6 +35,8 @@ _GEOM = GeomParams(
     rocker=MountTransform(t=(1.5, 0.0, 0.0), rvec=(-0.039, 0.0, 0.0)),
     az_harm=(0.3, -0.2),
     el_scale=0.92,
+    arm_correction=ArmCorrection(el_deg=(20.0, 50.0), rot_deg=((0.3, -0.1, 0.2), (-0.4, 0.1, 0.0)),
+                                 shift_mm=((0.5, 1.0, -0.2), (0.0, -1.2, 0.3))),
 )
 _MANUAL = GeomParams(extrinsic=None, arm_radius=212.0, camera_offset=17.0,
                      camera_tilt=0.0, camera_pan=3.0)

@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .pose import GeomParams, MountTransform, camera_pose_at
+from .pose import ArmCorrection, GeomParams, MountTransform, camera_pose_at
 from .transforms import Quat, Vec3
 
 
@@ -42,6 +42,7 @@ def compute_rig(
     extrinsic: MountTransform | None,
     turntable_axis: tuple[float, float] | None,
     rocker: MountTransform | None = None,
+    arm_correction: ArmCorrection | None = None,
 ) -> RigKinematics:
     """Compute the moving rig geometry at the static visual frame (az = 0)."""
     # Arm-tip: +X rotated by elevation only (az_vis = 0).
@@ -58,6 +59,7 @@ def compute_rig(
         camera_pan=camera_pan_deg,
         turntable_axis=turntable_axis,
         rocker=rocker,
+        arm_correction=arm_correction,
     )
     pose = camera_pose_at(0.0, el_deg, geom)
     camera_quat = pose.camera_quat or (0.0, 0.0, 0.0, 1.0)

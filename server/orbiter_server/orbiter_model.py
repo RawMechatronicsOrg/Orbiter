@@ -23,6 +23,7 @@ from typing import Any, Callable
 from config import settings
 from drive import AXES, axes_info
 from encoder_init import el_zero_set
+from markermap.core import arm_correction_table
 
 log = logging.getLogger("orbiter.model")
 
@@ -56,6 +57,9 @@ PERSISTED_FIELDS: frozenset[str] = frozenset({
     "az_encoder_correction",
     # EL encoder scale k (el_true = k·el) solved by the calibration.
     "el_encoder_scale",
+    # What the arm does beside turning about its hinge, as the calibration
+    # measured it.
+    "arm_correction",
     "motion_plan",
     # Binocular pair config — the per-run baseline the operator sets in the
     # Stereo tab (which camera is left/right, per-eye flips + rotation).
@@ -76,7 +80,7 @@ CALIBRATION_FIELDS: tuple[str, ...] = (
     "calibrated", "calib_rig_id", "calib_encoder_zero", "calib_motor_cal",
     "calib_extrinsic", "calib_map_world", "calib_map", "calib_landmarks",
     "calib_report", "calib_last_run",
-    "rocker_correction", "az_encoder_correction", "el_encoder_scale",
+    "rocker_correction", "az_encoder_correction", "el_encoder_scale", "arm_correction",
     "calib_test_msg",
     "arm_radius_mm", "camera_offset_mm", "camera_tilt_deg", "camera_pan_deg",
     "turntable_axis",
@@ -354,6 +358,11 @@ class ModelState:
     # absorbs a linear camera-bracket sag about the EL axis (identical
     # signature). None = exact (1.0).
     el_encoder_scale: float | None = None
+    # What the arm does beside turning about its one hinge, as the calibration
+    # measured it: {"el_deg": [...], "rot_deg": [[x, y, z], ...], "shift_mm":
+    # [[x, y, z], ...]}, a small turn and shift at each elevation the encoder
+    # reads (geom/rig.ArmCorrection). None = an arm that is one hinge.
+    arm_correction: dict[str, list] | None = None
     # Last "Test accuracy" result — a human string for the UI (runtime only).
     calib_test_msg: str = ""
     # Whether the firmware holds an EL zero of its own — derived from the
@@ -498,6 +507,17 @@ class ModelState:
         for key, value in state._derived(set(_DERIVED_FROM)).items():
             setattr(state, key, value)
         return state
+        try:
+            arm_correction_table(state.arm_correction)
+        except ValueError as exc:
+            # Every pose needs the table, and without it they would be wrong
+            # and look right: the calibration goes as a whole.
+            report = state.calib_report if isinstance(state.calib_report, dict) else {}
+            log.error("%s: %s — the geometry calibration is dropped. Calibrate again, or solve "
+                      "the saved run again (%s)", path, exc,
+                      report.get("run_dir", "its folder is not recorded"))
+            for key, value in state._uncalibrated().items():
+                setattr(state, key, value)
 
     # ── geometry calibration ───────────────────────────────────────────────
 
@@ -575,10 +595,14 @@ class ModelState:
         defaults = {f.name: f for f in fields(self)}
 
         def default(name: str) -> Any:
+        self.update(**self._uncalibrated())
+
+    def _uncalibrated(self) -> dict[str, Any]:
+        """The calibration's fields at their defaults."""
             f = defaults[name]
             return f.default_factory() if f.default_factory is not MISSING else f.default
 
-        self.update(**{name: default(name) for name in CALIBRATION_FIELDS})
+        return {name: default(name) for name in CALIBRATION_FIELDS}
 
     # ── mutation + change notification ─────────────────────────────────────
 

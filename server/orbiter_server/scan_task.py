@@ -46,7 +46,7 @@ from camera_adapter import get_preset
 from config import settings
 from drive import AXES
 from geom.pose import GeomParams, camera_pose_at
-from geom.rig import MountTransform
+from geom.rig import ArmCorrection, MountTransform
 from geom.scan_path import plan_scan_path
 from geom.transforms import (
     quat_mul,
@@ -153,6 +153,7 @@ def _geom_params() -> GeomParams:
                  if settings.az_harmonic_enabled
                  and getattr(model, "az_encoder_correction", None) else None),
         el_scale=getattr(model, "el_encoder_scale", None),
+        arm_correction=ArmCorrection.from_dict(getattr(model, "arm_correction", None)),
     )
 
 

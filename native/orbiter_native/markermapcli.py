@@ -1102,6 +1102,15 @@ def cmd_rig(args, out) -> int:
             f"{np.hypot(h[2], h[3]):.3f} deg")
     else:
         out("  AZ encoder harmonics   none carried")
+    if m.arm_correction:
+        out("  the arm beside its hinge, by elevation: turn deg / shift mm (x out along the "
+            "arm, y along the elevation axis, z up)")
+        for el, rot, shift in zip(*(m.arm_correction[k] for k in ("el_deg", "rot_deg",
+                                                                  "shift_mm"))):
+            out(f"    {el:6.2f}    " + " ".join(f"{v:+7.3f}" for v in rot) + "  / "
+                + " ".join(f"{v:+7.3f}" for v in shift))
+    else:
+        out("  arm correction         none carried: the arm moves as one hinge")
     x = m.calib_extrinsic["t"]
     out(f"  camera on the arm (X)  t = {x[0]:.2f} {x[1]:.2f} {x[2]:.2f} mm")
     if cal.holdout:
@@ -1116,9 +1125,10 @@ def cmd_rig(args, out) -> int:
             out(f"  elevation {ring:>3} deg: {r['n']} images, {r['pos_rms_mm']:.3f} mm, "
                 f"{r['rot_rms_deg']:.4f} deg, {r['reproj_px']:.3f} px")
         out("what each term buys (held-out prediction as terms are added):")
-        for row in cal.ladder:
-            label = " + ".join(row["terms"]) or "mount and map placement only"
-            out(f"  {label:<48} {row['pos_rms_mm']:8.3f} mm  {row['rot_rms_deg']:8.4f} deg  "
+        labels = [" + ".join(row["terms"]) or "mount and map placement only" for row in cal.ladder]
+        width = max(map(len, labels))
+        for label, row in zip(labels, cal.ladder):
+            out(f"  {label:<{width}} {row['pos_rms_mm']:8.3f} mm  {row['rot_rms_deg']:8.4f} deg  "
                 f"{row['reproj_px']:7.3f} px")
     if cal.conditioning:
         free, rig = cal.conditioning["free_poses"], cal.conditioning["rig"]

@@ -30,6 +30,9 @@ function fmtSolved(v: unknown): string {
     if ('rvec' in o || 't' in o) {
       return `rvec ${fmtSolved(o.rvec)} · t ${fmtSolved(o.t)}`;
     }
+    return Object.entries(o)
+      .map(([k, x]) => `${k} ${fmtSolved(x)}`)
+      .join(' · ');
   }
   return String(v);
 }
@@ -194,6 +197,7 @@ export function GeometryStateModal({
             <ReadRow label="calib_landmarks" value={fmtSolved(model.calib_landmarks)} />
             <ReadRow label="rocker_correction" value={fmtSolved(model.rocker_correction)} />
             <ReadRow label="el_encoder_scale" value={fmtSolved(model.el_encoder_scale)} />
+            <ReadRow label="arm_correction" value={fmtSolved(model.arm_correction)} />
             <ReadRow
               label="az_encoder_correction"
               value={fmtSolved(model.az_encoder_correction)}

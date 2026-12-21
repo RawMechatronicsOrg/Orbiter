@@ -71,7 +71,7 @@ export interface Commands {
    *  platform. The server refuses groups that cannot make a map. */
   setLandmarkGroups(groups: LandmarkGroup[], calibGroup?: string): void;
   /** Run the geometry calibration on the tile map and apply the result:
-   *  `full` = 3 elevation rings × 12 azimuths + 4 repeats (40 photos),
+   *  `full` = 6 elevation rings × 6 azimuths + 6 repeats (42 photos),
    *  `quick` = 2 rings × 8 + 2 repeats (18). Progress arrives in
    *  `model.calib_progress`, the report in `model.calib_last_run`. */
   calibrateGeometry(preset: 'full' | 'quick'): void;

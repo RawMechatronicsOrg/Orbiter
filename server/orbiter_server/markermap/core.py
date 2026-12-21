@@ -74,7 +74,6 @@ of being handed out.
 from __future__ import annotations
 
 import heapq
-import itertools
 import json
 import logging
 import math
@@ -3286,7 +3285,7 @@ def centre_distances(mmap: MarkerMap) -> dict:
 # The model is the server's, parameter for parameter (`geom/rig.py`,
 # `geom/pose.py`, `calibration.refine_full_model`):
 #
-#     T_world<-camera = Az_C(az') . T_rocker . El(el') . X
+#     T_world<-camera = Az_C(az') . D(el) . T_rocker . El(el') . X
 #
 #   * world is the platform's frame with Z along the turntable axis;
 #   * Az_C — rotation about the vertical line through `turntable_axis`
@@ -3294,6 +3293,14 @@ def centre_distances(mmap: MarkerMap) -> dict:
 #   * T_rocker — the elevation axis's tilt out of the horizontal, a rotation
 #     about X by rx (`rocker_correction`, rvec = (rx, 0, 0));
 #   * El — rotation about -Y, so +el lifts the camera toward +Z;
+#   * D — what the arm does beside turning about its one hinge, as measured
+#     (`arm_correction`): a small turn and shift of the whole arm, a table over
+#     the elevation the encoder reads, straight lines between its entries and
+#     the end entries held beyond them. Sag, the twist of the arm's beam under
+#     the phone, a bearing that is not round: anything that comes back the same
+#     at the same elevation, whatever it is made of. It does not depend on the
+#     azimuth: the first real runs had nothing left there once the harmonics
+#     were in;
 #   * X — the camera's mount on the arm, camera frame -> EL frame
 #     (`calib_extrinsic`), the camera frame being OpenCV's;
 #   * az' = az + h0 sin az + h1 cos az + h2 sin 2az + h3 cos 2az
@@ -3315,9 +3322,12 @@ def centre_distances(mmap: MarkerMap) -> dict:
 # reprojection problem with NO pose per photograph: each photograph's pose is
 # what the model says its two angles give.
 
-def _rig_camera_from_map(az_deg, el_deg, X_r, X_t, Z_r, Z_t, cx, rx, k, harm):
+def _rig_camera_from_map(az_deg, el_deg, X_r, X_t, Z_r, Z_t, cx, rx, k, harm,
+                         correction=None):
     """Map -> camera for each (az, el): rotations (n, 3, 3) and translations
-    (n, 3). Vectorised twin of the server's frame graph."""
+    (n, 3). Vectorised twin of the server's frame graph. `correction` is the
+    arm's table: elevations as read, rising (m,), and at each a rotation vector
+    in radians and a shift in mm (m, 6)."""
     az = np.asarray(az_deg, float)
     el = np.asarray(el_deg, float)
     r = np.radians(az)
@@ -3332,15 +3342,48 @@ def _rig_camera_from_map(az_deg, el_deg, X_r, X_t, Z_r, Z_t, cx, rx, k, harm):
     Ry[:, 0, 0], Ry[:, 0, 2], Ry[:, 2, 0], Ry[:, 2, 2], Ry[:, 1, 1] = \
         np.cos(e), -np.sin(e), np.sin(e), np.cos(e), 1.0
     Rx = _exp(np.array([rx, 0.0, 0.0]))
-    R_we = Rz @ Rx @ Ry                           # world <- el frame
+    R_ae = Rx @ Ry                                # az frame <- el frame
     c = np.array([cx, 0.0, 0.0])
     t_we = c - Rz @ c
+    if correction is not None:
+        at, table = correction
+        d = np.stack([np.interp(el, at, column) for column in np.asarray(table).T], axis=1)
+        R_ae = _exp(d[:, :3]) @ R_ae
+        t_we = t_we + np.einsum("nij,nj->ni", Rz, d[:, 3:])
+    R_we = Rz @ R_ae                              # world <- el frame
     R_wc = R_we @ _exp(X_r)                       # world <- camera
     t_wc = R_we @ X_t + t_we
     R_cw = np.transpose(R_wc, (0, 2, 1))
     t_cw = -np.einsum("nij,nj->ni", R_cw, t_wc)
     Rzm = _exp(Z_r)
     return R_cw @ Rzm, np.einsum("nij,j->ni", R_cw, Z_t) + t_cw
+
+
+def arm_correction_table(d: dict | None) -> tuple[np.ndarray, np.ndarray] | None:
+    """An `arm_correction` (see `RigModel`) as `_rig_camera_from_map` takes it:
+    the rising elevations (m,), and at each a rotation vector in radians and a
+    shift in mm (m, 6). None for an arm that is one hinge. A table that is
+    there but cannot be used raises ValueError: left out, it would give poses
+    that are wrong and look right."""
+    if not d:
+        return None
+    try:
+        at, rot, shift = (np.asarray(d[k], float) for k in ("el_deg", "rot_deg", "shift_mm"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"the arm's correction cannot be read: {exc!r}") from None
+    if (at.ndim != 1 or not len(at) or rot.shape != (len(at), 3) or shift.shape != rot.shape
+            or not all(np.isfinite(a).all() for a in (at, rot, shift))
+            or (np.diff(at) <= 0).any()):
+        raise ValueError("the arm's correction is not a table over rising elevations")
+    return at, np.hstack([np.radians(rot), shift])
+
+
+#: The JSON a `RigModel` is written as: schema and version, without an
+#: `arm_correction` and with one. The schema differs, not the version alone,
+#: because the code from before the correction looks at the schema only and
+#: would drop the field without a word - and a pose without one of its terms is
+#: a wrong pose that looks like a right one.
+_RIGMODEL_JSON = {False: ("orbiter.rigmodel", 1), True: ("orbiter.rigmodel.v2", 2)}
 
 
 @dataclass
@@ -3364,6 +3407,12 @@ class RigModel:
     az_encoder_correction: list[float] | None = None
     #: k in el_true = k.el, or None for an exact EL encoder.
     el_encoder_scale: float | None = None
+    #: {"el_deg": [...], "rot_deg": [[x, y, z], ...], "shift_mm": [[x, y, z], ...]}:
+    #: how the arm really stands at each elevation the encoder reads, against
+    #: the one hinge above — a turn about the world's origin and a shift, in
+    #: the frame the table turns in. Rising elevations; straight lines between
+    #: them, the end entries held beyond. None for an arm that is one hinge.
+    arm_correction: dict | None = None
     camera_fx: float = 0.0
     camera_fy: float = 0.0
     camera_cx: float = 0.0
@@ -3377,6 +3426,10 @@ class RigModel:
         return Intrinsics(self.camera_fx, self.camera_fy, self.camera_cx, self.camera_cy,
                           tuple(self.camera_distortion))
 
+    def __post_init__(self) -> None:
+        if arm_correction_table(self.arm_correction) is None:
+            self.arm_correction = None             # an empty one is none
+
     def _args(self):
         rk = self.rocker_correction
         return (np.asarray(self.calib_extrinsic["rvec"], float),
@@ -3385,7 +3438,8 @@ class RigModel:
                 np.asarray(self.calib_map_world["t"], float),
                 float(self.turntable_axis[0]), float(rk["rvec"][0]) if rk else 0.0,
                 1.0 if self.el_encoder_scale is None else float(self.el_encoder_scale),
-                (list(self.az_encoder_correction or []) + [0.0] * 4)[:4])
+                (list(self.az_encoder_correction or []) + [0.0] * 4)[:4],
+                arm_correction_table(self.arm_correction))
 
     def camera_from_map(self, az_deg: float, el_deg: float) -> tuple[np.ndarray, np.ndarray]:
         """The pose the house uses everywhere — map -> camera `(R, t)`, mm —
@@ -3409,7 +3463,7 @@ class RigModel:
         return point, Rz.T @ np.array([0.0, 0.0, 1.0])
 
     def world_from_camera(self, az_deg: float, el_deg: float) -> np.ndarray:
-        """4x4 `T_world<-camera`, the server's `Az_C.T_rocker.El.X`."""
+        """4x4 `T_world<-camera`, the server's `Az_C.D.T_rocker.El.X`."""
         R, t = self.camera_from_map(az_deg, el_deg)
         Rz, tz = _exp(self._args()[2]), self._args()[3]
         out = np.eye(4)
@@ -3418,14 +3472,38 @@ class RigModel:
         out[:3, 3] = Rz @ (-R.T @ t) + tz
         return out
 
+    def seat(self, az_deg: float, el_deg: float, R: np.ndarray, t: np.ndarray
+             ) -> tuple[dict, float, float]:
+        """The camera's mount as ONE photograph of the tiles shows it: taken at
+        these two encoder angles, with the camera found at `(R, t)`, map ->
+        camera (`localize`). Returns it in the form of `calib_extrinsic`, and
+        how far that camera is from where this model puts it: mm and degrees.
+
+        The whole difference is given to the mount, so the machine with it is
+        exact at this photograph. Between two days it is the mount that
+        differs — the head settles on the arm, the phone in its holder — and
+        what the arm and the table do comes back: on 39 scans of three
+        calibrations the difference given to the mount left half the error it
+        left given to the arm's frame (native/docs/MARKERMAP.md, section 9)."""
+        predicted = self.world_from_camera(az_deg, el_deg)
+        Rz, tz = _exp(self._args()[2]), self._args()[3]
+        # predicted = A . X and seen = A . X'  =>  X' = X . predicted^-1 . seen
+        Rp, tp = _inv(predicted[:3, :3], predicted[:3, 3])
+        seen = _mul((Rz, tz), _inv(np.asarray(R, float), np.asarray(t, float)))
+        moved = _mul((Rp, tp), seen)
+        Rx, tx = _mul((_exp(self._args()[0]), self._args()[1]), moved)
+        return ({"rvec": [float(v) for v in _log(Rx)], "t": [float(v) for v in tx]},
+                float(np.linalg.norm(moved[1])), _angle_deg(moved[0], np.eye(3)))
+
     def to_json(self) -> dict:
-        return {"schema": "orbiter.rigmodel", "version": 1, "units": "mm, degrees",
+        schema, version = _RIGMODEL_JSON[self.arm_correction is not None]
+        return {"schema": schema, "version": version, "units": "mm, degrees",
                 **{k: (list(v) if isinstance(v, tuple) else v) for k, v in self.__dict__.items()}}
 
     @classmethod
     def from_json(cls, d: dict) -> "RigModel":
-        if d.get("schema") != "orbiter.rigmodel":
-            raise ValueError(f"not a rig model: schema is {d.get('schema')!r}")
+        if d.get("schema") not in {schema for schema, _ in _RIGMODEL_JSON.values()}:
+            raise ValueError(f"not a rig model this code reads: schema is {d.get('schema')!r}")
         keys = cls.__dataclass_fields__
         got = {k: v for k, v in d.items() if k in keys}
         got["turntable_axis"] = tuple(got.get("turntable_axis", (0.0, 0.0)))
@@ -3439,15 +3517,16 @@ class RigCalibration:
     model: RigModel
     #: The tile map as solved together with the machine.
     map: MarkerMap
-    #: Reprojection rms over all photographs under the machine model (every
-    #: pose from its two angles), and with a free pose per photograph. The gap
-    #: is what the machine does that the model does not: play, flex, an
-    #: encoder that does not repeat.
+    #: Reprojection rms under the final model (every pose from its two angles)
+    #: over the photographs it has the arm of (`rings`, "used"), and with a
+    #: free pose per photograph. The gap is what the machine does that the
+    #: model does not: play, flex, an encoder that does not repeat.
     rms_model_px: float
     rms_free_px: float
+    #: How many photographs the machine is fitted on.
     frames: int
     #: Which terms the final model carries: any of "axis", "rocker",
-    #: "el_scale", "az_harmonics".
+    #: "el_scale", "az_harmonics", "arm_correction".
     terms: tuple[str, ...]
     #: Prediction on photographs HELD OUT of the fit, the model fitted on the
     #: rest: the predicted camera against the camera solved from that
@@ -3473,17 +3552,21 @@ class RigCalibration:
     #: the arm not moving as one hinge.
     rms_rings_px: float = 0.0
     #: Ring by ring, keyed by the ring's elevation in whole degrees: photos,
-    #: how many of them the machine was fitted on, the ring's fit with a mount
-    #: of its own (`ring_px`), its scatter at the platform (`scatter_mm`), its
-    #: fit under the machine model (`model_px`), and — when its repeats did
-    #: not land where the first visits were — both seatings and which was kept.
+    #: how many of them the model has the arm of (`used`: those its correction
+    #: is fitted on there, without one those the machine is), the ring's fit
+    #: with a mount of its own (`ring_px`), its scatter at the platform
+    #: (`scatter_mm`), the fit of the photographs used and of the others under
+    #: the model (`model_px`, `excluded_px`).
     rings: dict = field(default_factory=dict)
     #: Stops photographed twice: each repeat against its first visit, and the
     #: figures per elevation. None when no stop was repeated.
     repeatability: dict | None = None
     #: Photographs kept out of the machine's fit, and why: `{name: reason}`.
     excluded: dict = field(default_factory=dict)
-    #: The verdict of the gate: `{"ok", "reasons", "limits", "measured"}`.
+    #: The verdict of the gate: `{"ok", "reasons", "limits", "measured"}`. It
+    #: is on the machine WITHOUT the arm's correction, and so are its figures:
+    #: a table of corrections fits a camera that slipped between two rings as
+    #: well as it fits an arm that bends.
     acceptance: dict = field(default_factory=dict)
 
     @property
@@ -3505,7 +3588,7 @@ class RigCalibration:
                 "camera": None if self.camera_fit is None else self.camera_fit.to_json()}
 
 
-_RIG_TERMS = ("axis", "rocker", "el_scale", "az_harmonics")
+_RIG_TERMS = ("axis", "rocker", "el_scale", "az_harmonics", "arm_correction")
 
 
 #: Photographs whose elevations differ by less than this are one ring.
@@ -3532,16 +3615,16 @@ class RigGate:
     ====================================  ===========  ====================
                                           sound fit    unsound fit
     ====================================  ===========  ====================
-    reprojection under the model          0.30 deg     1.5 deg
-    held-out reprojection                 0.31 deg     1.6 deg
-    held-out camera rotation              0.54 deg     4.1 deg
-    held-out camera position / distance   0.5 %        4.5 %
-    elevation axis out of level           1.4 deg      (first solve: 18 deg)
+    reprojection under the model          0.29 deg     1.6 deg
+    held-out reprojection                 0.29 deg     1.6 deg
+    held-out camera rotation              0.40 deg     4.7 deg
+    held-out camera position / distance   0.3 %        5.6 %
+    elevation axis out of level           1.1 deg      (first solve: 18 deg)
     EL encoder scale off 1                1.5 %        (first solve: 55 %)
     ====================================  ===========  ====================
 
     (sound: the ring the arm sat differently for fitted on its repeats;
-    unsound: every photograph in one fit.)
+    unsound: every photograph in one fit; both without the arm's correction.)
     """
 
     #: Reprojection under the machine model, and of the held-out photographs,
@@ -3566,12 +3649,17 @@ class RigGate:
     #: A ring's repeats have MOVED when they land further from their first
     #: visits, at the platform, than this many mm and this many times the
     #: ring's own scatter (what stops of one ring differ by among themselves).
+    #: A quarter of the mm is enough when one hinge tells the repeats from the
+    #: first visits (`seating_gain`).
     repeat_mm: float = 2.0
     repeat_ratio: float = 4.0
     #: A moved ring is fitted on its repeats instead of its first visits when
     #: one hinge then explains the photographs this much better (ratio of the
     #: ring-averaged reprojection).
     seating_gain: float = 0.5
+    #: Choices of seatings within this ratio of the best count as equal, and
+    #: the one with the fewest rings on their repeats is taken.
+    seating_tie: float = 1.3
 
 
 def _elevation_rings(el: np.ndarray) -> list[np.ndarray]:
@@ -3606,7 +3694,7 @@ def _rms_of(values) -> float:
 
 def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, float]],
                   intrinsics, cfg: MapConfig = MapConfig(), group: str | None = None,
-                  terms: Sequence[str] = ("axis", "rocker", "el_scale"),
+                  terms: Sequence[str] = ("axis", "rocker", "el_scale", "arm_correction"),
                   az_harmonics: bool | str = "auto", estimate: Sequence[str] = (),
                   fit_marker: bool | None = None, holdout_every: int = 4,
                   gate: RigGate = RigGate()) -> RigCalibration:
@@ -3632,13 +3720,17 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
     3. the repeats: every stop photographed twice says how far the rig lands
        from where it was. A ring whose repeats MOVED (see `RigGate`) was
        photographed in two seatings of the arm; the machine is then fitted
-       with that ring's first visits and with its repeats, and the seating
-       that one hinge explains is kept — both figures are reported, and the
-       photographs of the other seating are listed in `excluded`;
+       with that ring's first visits and with its repeats - a slip is in
+       every ring photographed before it - and the seating that one hinge
+       explains is kept: the figures are reported, and the photographs of the
+       other seating are listed in `excluded`;
     4. the MACHINE stage: the mount, the map's placement, the axis and encoder
        terms, on reprojection with NO pose per photograph, the map and the
        camera held at what stage 2 found. Started from a closed form (rotations
-       by Park's hand-eye on relative motions, translations by least squares);
+       by Park's hand-eye on relative motions, translations by least squares).
+       On top of it, the machine held, the arm's correction: a small turn and
+       shift at each elevation ring, from that ring's photographs - the
+       repeats, if it moved: they show the arm where it was last seen;
     5. the same fit with every `holdout_every`-th photograph of each ring left
        out, and the left-out ones predicted — per elevation ring, and once per
        correction term added, which is what says what each term buys. The
@@ -3651,10 +3743,14 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
        tested what it predicts.
 
     `terms` are the corrections the final model may carry: "axis" (cx),
-    "rocker" (the EL axis's tilt), "el_scale" (k). The AZ harmonics are
-    another four numbers that can soak up anything periodic, so by default
-    ("auto") they are kept only when the photographs go all the way round and
-    the held-out prediction is at least 5 % better with them.
+    "rocker" (the EL axis's tilt), "el_scale" (k), and "arm_correction", the
+    table of what the arm does beside that. The table is six numbers for each
+    elevation ring, kept only when the held-out prediction is at least 5 %
+    better with it. The AZ harmonics are another four numbers that can soak up
+    anything periodic, so by default ("auto") they are kept only when the
+    photographs go all the way round and the held-out prediction is again at
+    least 5 % better with them - judged with the arm corrected, where a few
+    tenths of a degree of encoder error are not lost under the arm's own.
 
     Raises ValueError, saying what is missing, when the photographs cannot
     determine the machine: a single elevation ring cannot tell the arm's axis
@@ -3662,6 +3758,7 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
     table's axis. A confident answer from such data would be worse than none.
     """
     spec = cfg.group(group)
+    correcting = "arm_correction" in terms
     terms = tuple(t for t in _RIG_TERMS[:3] if t in terms)
     estimate = tuple(e for e in ("f", "a", "c", "k") if e in estimate)
     warnings: list[str] = []
@@ -3950,7 +4047,7 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
     v, ring_sol = ring_fit(v, v_free)
     _logger.debug("rig: ring stage: camera %s, %.2f px (status %s, %d evaluations)",
                np.round(v[p_C:], 4), _rms(ring_errors(v)), ring_sol.status, ring_sol.nfev)
-    tiles_v, cam_v = v[:p_Z].copy(), v[p_C:].copy()
+    tiles_v, cam_v, table_harm = v[:p_Z].copy(), v[p_C:].copy(), v[p_H:p_C].copy()
     RZr, tZr = _exp(v[p_Z:p_Z + 3]), v[p_Z + 3:p_Z + 6].copy()
     turn = np.radians(az0)
     az_t = az0 + (v[p_H] * np.sin(turn) + v[p_H + 1] * np.cos(turn)
@@ -3993,8 +4090,12 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
     seen = [under_final(f) for f in rows]
     free_R, free_t, free_sq, free_n = np.empty((n, 3, 3)), np.empty((n, 3)), 0.0, 0
     for i in range(n):
-        free_R[i], free_t[i], *_ = _refine_camera(K, seen[i], poses, (RB[i], tB[i]),
-                                                  cfg.huber_px)
+        # From the pose under the camera as GIVEN, a focal length of 2 % away
+        # and with it every residual pixels long. A Huber loss with all of its
+        # residuals beyond the bend has no curvature to step by and stays where
+        # it is, so plain least squares first.
+        start = _refine_camera(K, seen[i], poses, (RB[i], tB[i]), 1e6)[:2]
+        free_R[i], free_t[i], *_ = _refine_camera(K, seen[i], poses, start, cfg.huber_px)
         pts = np.concatenate([o.local @ poses[o.id][0].T + poses[o.id][1] for o in seen[i]])
         e = project(K, free_R[i], free_t[i], pts) - np.concatenate([o.uv for o in seen[i]])
         free_sq += float(np.sum(e ** 2))
@@ -4046,14 +4147,12 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
                       "pos_mm": float(np.linalg.norm(cj - ci)),
                       "rot_deg": _angle_deg(Ri, Rj),
                       "turn": np.degrees(_log(Rj @ Ri.T)), "shift": cj - ci})
-    moved = []
-    for r in range(len(labels)):
-        mine = [pr for pr in pairs if pr["ring"] == r]
-        if not mine:
-            continue
-        limit = max(gate.repeat_mm, gate.repeat_ratio * scatter.get(r, 0.0))
-        if _rms_of([pr["object_mm"] for pr in mine]) > limit:
-            moved.append(r)
+    apart = {r: _rms_of([pr["object_mm"] for pr in pairs if pr["ring"] == r])
+             for r in sorted({pr["ring"] for pr in pairs})}
+
+    def moved_by(at_least_mm):
+        return [r for r, mm in apart.items()
+                if mm > max(at_least_mm, gate.repeat_ratio * scatter.get(r, 0.0))]
 
     # 4. the machine. One vector: tiles | map placement Z | mount X | cx, rx,
     # k, h0..h3 | camera. Tiles and camera stay at the ring stage's values.
@@ -4064,13 +4163,14 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
              + ["f", "pcx", "pcy", "k1", "k2", "fyfx"])
     ident = (np.zeros(3), np.zeros(3))
 
-    def closed_form(sel):
+    def closed_form(sel, harm=zeros4):
         """A.X.B = Z with A = Rz(az).Ry(-el) (pure rotation while cx = 0) and
-        B = map -> camera as each photograph's own tiles give it."""
+        B = map -> camera as each photograph's own tiles give it. `harm` are
+        the AZ encoder's harmonics to start from."""
         sel = np.asarray(sel, int)
         Rb, tb = free_R[sel], free_t[sel]
         RA = np.transpose(_rig_camera_from_map(az0[sel], el0[sel], *ident, *ident, 0.0, 0.0,
-                                               1.0, zeros4)[0], (0, 2, 1))     # world <- el
+                                               1.0, harm)[0], (0, 2, 1))       # world <- el
         m = len(sel)
         step = max(1, m * (m - 1) // 2 // 4000)
         M = np.zeros((3, 3))
@@ -4091,7 +4191,7 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
         rhs = np.concatenate([RA[i] @ RX @ tb[i] for i in range(m)])
         sol = np.linalg.lstsq(lhs, rhs, rcond=None)[0]
         return np.concatenate([tiles_v, _log(RZ), sol[:3], _log(RX), sol[3:],
-                               [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], cam_v])
+                               [0.0, 0.0, 1.0, *harm], cam_v])
 
     def mask(active):
         free = np.zeros(o_cam + 6, bool)
@@ -4102,20 +4202,22 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
         free[o_m + 3:o_m + 7] = "az_harmonics" in active
         return free
 
-    def machine_poses(full, az, el):
+    # `fix` from here on is the arm's correction, as `_rig_camera_from_map`
+    # takes it; None is the machine alone.
+    def machine_poses(full, az, el, fix=None):
         return _rig_camera_from_map(az, el, full[o_X:o_X + 3], full[o_X + 3:o_X + 6],
                                     full[o_Z:o_Z + 3], full[o_Z + 3:o_Z + 6], full[o_m],
-                                    full[o_m + 1], full[o_m + 2], full[o_m + 3:o_m + 7])
+                                    full[o_m + 1], full[o_m + 2], full[o_m + 3:o_m + 7], fix)
 
-    def errors(full, data):
-        return pixel_errors(tile_points(full[:o_Z], data), *machine_poses(full, data[6], data[7]),
-                            full[o_cam:], data)
+    def errors(full, data, fix=None):
+        return pixel_errors(tile_points(full[:o_Z], data),
+                            *machine_poses(full, data[6], data[7], fix), full[o_cam:], data)
 
-    def lifted_errors(full, data, sel):
+    def lifted_errors(full, data, sel, fix=None):
         """The seen points lifted off the platform: where the model's pose puts
         them against where the photograph's own pose does, ideal pixels."""
         q = tile_points(full[:o_Z], data) + lift
-        R, t = machine_poses(full, data[6], data[7])
+        R, t = machine_poses(full, data[6], data[7], fix)
         f_i = data[0]
         Xm = np.einsum("pij,pj->pi", R[f_i], q) + t[f_i]
         own = np.asarray(sel, int)[f_i]
@@ -4144,10 +4246,32 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
         full[free] = sol.x
         return full, sol, free
 
-    def per_photo(full, sel):
+    def correction(sel, full):
+        """What the arm does beside turning about its hinge: at each ring of
+        the photographs `sel`, the turn and the shift that bring the machine
+        `full`, held as it is, to the ring's photographs. A ring of one or two
+        has an entry too: without, it would be given its neighbours', which
+        its photographs may say is wrong."""
+        sel = np.asarray(sel, int)
+        at = np.array([el0[sel[ring_no[sel] == r]].mean() for r in np.unique(ring_no[sel])])
+        data = stack(sel)
+        w2 = np.repeat(data[5], 2)
+        typical = np.tile([0.005, 0.005, 0.005, 1.0, 1.0, 1.0], len(at))
+
+        def resid(x):
+            fix = at, x.reshape(-1, 6)
+            # A typical correction costs a pixel: nothing beside a ring's
+            # tiles, enough to hold what one poor photograph leaves open.
+            return np.concatenate([errors(full, data, fix).ravel() * w2,
+                                   lifted_errors(full, data, sel, fix).ravel() * w2,
+                                   x / typical])
+
+        return at, robust(resid, np.zeros(len(typical)), typical).x.reshape(-1, 6)
+
+    def per_photo(full, sel, fix=None):
         """Reprojection rms of each photograph of `sel` under the model."""
         data = stack(sel)
-        sq = np.sum(errors(full, data) ** 2, axis=1)
+        sq = np.sum(errors(full, data, fix) ** 2, axis=1)
         return np.array([math.sqrt(float(sq[data[0] == i].mean())) for i in range(len(sel))])
 
     steps = [()]
@@ -4155,10 +4279,10 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
         steps.append(steps[-1] + (t,))
     plain = list(steps)                            # the rungs without harmonics
 
-    def machine(sel, rungs):
+    def machine(sel, rungs, harm=zeros4):
         """The model fitted on the photographs `sel`, rung after rung: each
         starts from the one below — the terms are added, not re-derived."""
-        data, full, sol, free = stack(sel), closed_form(sel), None, None
+        data, full, sol, free = stack(sel), closed_form(sel, harm), None, None
         for active in rungs:
             full, sol, free = fit(sel, data, active, full)
         return full, sol, free
@@ -4174,31 +4298,44 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
 
     def ring_score(sel):
         """One hinge's fit to a choice of photographs: reprojection rms, every
-        ring counting once however many photographs stand for it."""
+        ring counting once however many photographs stand for it. The AZ
+        encoder is read as the ring stage has it: left uncorrected, half a
+        degree of it hides which of two seatings is the hinge's."""
         coverage([rows[i] for i in sel])
-        full, _, _ = machine(sel, plain)
+        full, _, _ = machine(sel, plain, table_harm)
         px = per_photo(full, sel)
         return _rms_of([_rms_of(px[[k for k, i in enumerate(sel) if ring_no[i] == r]])
                         for r in sorted({int(ring_no[i]) for i in sel})])
 
-    choice = {r: "first" for r in moved}
-    seatings = []
-    if moved:
-        for combo in itertools.product(("first", "repeat"), repeat=min(len(moved), 3)):
-            trial = {**choice, **dict(zip(moved, combo))}
-            try:
-                seatings.append((ring_score(selection(trial)), trial))
-            except ValueError:
-                continue                           # what is left is not a rig's worth
-        if not seatings:
-            raise ValueError(
-                "the arm did not come back to where it had been (repeats at "
-                + ", ".join(f"{labels[r]}" for r in moved) + " degrees landed elsewhere), and "
-                "neither its first visits nor its repeats leave two full rings to fit")
-        base = next((s for s, c in seatings if all(v == "first" for v in c.values())), None)
-        best, best_choice = min(seatings, key=lambda sc: sc[0])
-        if base is None or best <= gate.seating_gain * base:
-            choice = best_choice
+    # The repeats show the arm where it was last seen, and one slip is in every
+    # ring photographed before it. So of the rings whose repeats stand clearly
+    # apart the first so many, as photographed, are taken from their repeats.
+    # Rings apart by less than `repeat_mm` are among them: that much can be play
+    # - and then they keep all their photographs - or a slip, if one hinge says so.
+    slipped = moved_by(gate.repeat_mm)
+    doubted = sorted(moved_by(0.25 * gate.repeat_mm), key=lambda r: firsts[r][0])
+    choice, likely = {}, {}
+    seatings = []                                  # about a second for each
+    for k in range(len(doubted) + 1 if doubted else 0):
+        trial = {r: "repeat" if r in doubted[:k] else "first" for r in doubted}
+        try:
+            seatings.append((ring_score(selection(trial)), trial))
+        except ValueError:
+            if k == 0:
+                raise
+            continue                               # what is left is not a rig's worth
+    if seatings:
+        # The fewest that do: a ring's one repeat fits a hinge more easily than
+        # its six first visits, and with play alone by up to a quarter.
+        best = min(score for score, _ in seatings)
+        likely = next(trial for score, trial in seatings if score <= gate.seating_tie * best)
+        if best <= gate.seating_gain * seatings[0][0]:
+            choice = likely
+    # Of one slip, some rings can be over the limit and some just under it: once
+    # it is known to have happened, it is in all those that fit it best.
+    moved = [r for r in doubted if r in slipped or choice.get(r) == "repeat"
+             or (slipped and likely[r] == "repeat")]
+    choice = {r: choice.get(r, "first") for r in moved}
     use = selection(choice)
     arc, notes = coverage([rows[i] for i in use])
     warnings += notes
@@ -4226,12 +4363,12 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
     train = [i for i in use if i not in held]
     test = [i for i in use if i in held]
 
-    def predict_error(full):
+    def predict_error(full, fix=None):
         """Held-out photographs: the camera the angles predict against the
         camera their own tiles give."""
         out = []
         for i in test:
-            Rp, tp = machine_poses(full, az0[[i]], el0[[i]])
+            Rp, tp = machine_poses(full, az0[[i]], el0[[i]], fix)
             Rp, tp = Rp[0], tp[0]
             pts = np.concatenate([o.local @ poses[o.id][0].T + poses[o.id][1]
                                   for o in seen[i]])
@@ -4258,25 +4395,52 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
     try_harm = az_harmonics is True or (az_harmonics == "auto" and arc >= 300.0)
     if try_harm:
         steps.append(steps[-1] + ("az_harmonics",))
+    # The machines the choice is between: with the harmonics and without, or
+    # the one there is.
+    machines = steps[-2:] if try_harm and az_harmonics == "auto" else steps[-1:]
+    correcting = correcting and bool(test)         # kept on evidence, as they are
+
+    def corrected(active):
+        return active + ("arm_correction",) if correcting else active
+
     ladder, held_by_step = [], {}
+
+    def rung(active, full, fix=None):
+        rows_ = predict_error(full, fix)
+        held_by_step[active] = rows_
+        sm = summarise(rows_)
+        ladder.append({"terms": list(active), "pos_rms_mm": sm["pos_rms_mm"],
+                       "rot_rms_deg": sm["rot_rms_deg"], "reproj_px": sm["reproj_px"],
+                       "object_rms_mm": sm["object_rms_mm"],
+                       "lifted_rms_mm": sm["lifted_rms_mm"]})
+
     if test:
-        train_data, start = stack(train), closed_form(train)
+        train_data, start, trained = stack(train), closed_form(train), {}
         for active in steps:
-            full, _, _ = fit(train, train_data, active, start)
-            start = full
-            rows_ = predict_error(full)
-            held_by_step[active] = rows_
-            sm = summarise(rows_)
-            ladder.append({"terms": list(active), "pos_rms_mm": sm["pos_rms_mm"],
-                           "rot_rms_deg": sm["rot_rms_deg"], "reproj_px": sm["reproj_px"],
-                           "object_rms_mm": sm["object_rms_mm"],
-                           "lifted_rms_mm": sm["lifted_rms_mm"]})
-    final_terms = steps[-1]
-    if try_harm and az_harmonics == "auto":
-        # Kept only on evidence: with nothing held out there is none.
-        earned = bool(test) and ladder[-1]["reproj_px"] < 0.95 * ladder[-2]["reproj_px"]
-        if not earned:
-            final_terms = steps[-2]                # they did not earn their four numbers
+            start = trained[active] = fit(train, train_data, active, start)[0]
+            rung(active, start)
+        if correcting:
+            for active in machines:
+                rung(corrected(active), trained[active],
+                     correction(train, trained[active]))
+
+    def better(more, less):
+        """Do the held-out photographs say the terms `more` earn their keep
+        over `less`? With nothing held out there is no evidence, and no."""
+        return bool(test) and (summarise(held_by_step[more])["reproj_px"]
+                               < 0.95 * summarise(held_by_step[less])["reproj_px"])
+
+    def machine_by(rung_of):
+        """The machine whose rung predicts best; the harmonics have to earn
+        their four numbers."""
+        return (machines[0] if len(machines) == 2
+                and not better(rung_of(machines[1]), rung_of(machines[0])) else machines[-1])
+
+    machine_terms = machine_by(corrected)
+    final_terms = corrected(machine_terms)
+    if correcting and not better(final_terms, machine_terms):
+        # No table, so the harmonics are judged without it too.
+        machine_terms = final_terms = machine_by(lambda active: active)
     holdout = {}
     if test:
         rows_ = held_by_step[final_terms]
@@ -4285,8 +4449,23 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
                              for ring in sorted({r[0] for r in rows_})}}
 
     # The final fit, on every photograph the machine is fitted on.
-    full, _, free = machine(use, steps[:steps.index(final_terms) + 1])
-    model_px = per_photo(full, list(range(n)))     # every photograph, used or not
+    full, _, free = machine(use, steps[:steps.index(machine_terms) + 1])
+    # The table can have the arm where it was last seen also at a ring the
+    # machine had to be fitted on the first visits of, and has to: an entry is
+    # all that ring's, with no other ring to hold it.
+    fix, shown = None, use
+    if final_terms != machine_terms:
+        shown = [i for i in use if choice.get(ring_no[i]) != "first"]
+        shown = sorted(shown + [j for r in moved if choice[r] == "first" for j in repeats[r]])
+        fix = correction(shown, full)
+        for r in np.unique(ring_no[shown]):
+            count = int(np.sum(ring_no[shown] == r))
+            if count < _RING_MIN_PHOTOS:
+                warnings.append(
+                    f"the arm's correction at {labels[r]} degrees rests on {count} photograph(s): "
+                    "what is wrong with one goes into every pose near that elevation, and none "
+                    "was held out to show it")
+    model_px = per_photo(full, list(range(n)), fix)    # every photograph, used or not
 
     # Formal uncertainty of the machine terms: from the pixels of the tiles
     # alone, with the tiles themselves free. The lifted points are not data —
@@ -4304,7 +4483,8 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
         return errors(trial, use_data).ravel() * use_w
 
     x_now = full[wide]
-    rms_model = _rms(errors(full, use_data))
+    rms_machine = _rms(errors(full, use_data))     # the machine alone: the gate's
+    rms_model = _rms(errors(full, stack(shown), fix))
     J = np.empty((len(use_w), len(x_now)))
     for j, h in enumerate(1e-4 * scale[wide]):
         step = np.zeros(len(x_now))
@@ -4342,8 +4522,8 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
         warnings.append(
             f"under the machine model the photographs fit to {rms_model:.2f} px against "
             f"{rms_free:.2f} px with free poses and {rms_rings:.2f} px with a mount per ring: "
-            "the arm does not move as the one hinge the model has - play, flex, or an "
-            "encoder term the model lacks")
+            "the arm does not move as the model has it - play, flex, or an encoder term "
+            "the model lacks")
 
     out_map = replace(mmap, poses=poses, summary={
         **mmap.summary, "rings_rms_px": round(rms_rings, 4),
@@ -4360,6 +4540,9 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
                            if "rocker" in final_terms else None),
         az_encoder_correction=harm if "az_harmonics" in final_terms else None,
         el_encoder_scale=float(full[o_m + 2]) if "el_scale" in final_terms else None,
+        arm_correction=None if fix is None else {
+            "el_deg": [float(x) for x in fix[0]],
+            "rot_deg": np.degrees(fix[1][:, :3]).tolist(), "shift_mm": fix[1][:, 3:].tolist()},
         camera_fx=float(final_intr.fx), camera_fy=float(final_intr.fy),
         camera_cx=float(final_intr.cx), camera_cy=float(final_intr.cy),
         camera_distortion=[float(x) for x in final_intr.dist],
@@ -4421,12 +4604,16 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
             "seatings": [{"fitted_on": {str(labels[r]): c for r, c in trial.items()},
                           "reproj_px": round(score, 3)} for score, trial in seatings],
             "kept": {str(labels[r]): c for r, c in choice.items()}}
+        # Every choice of seatings is in `seatings`; said aloud are the first
+        # visits and the one that counts: the likely one, or the runner-up.
+        others = [s for s in seatings[1:] if s[1] == likely] \
+            or sorted(seatings[1:], key=lambda s: s[0])[:1]
+        tried = "; ".join(
+            f"{' and '.join(f'{labels[r]} deg on its {c} visits' for r, c in trial.items())}"
+            f": {score:.1f} px" for score, trial in seatings[:1] + others)
         for r in moved:
             got = by_ring[str(labels[r])]
             sideways = got["across_deg"] > 2.0 * abs(got["about_elevation_axis_deg"])
-            tried = "; ".join(
-                f"{' and '.join(f'{k} deg on its {c} visits' for k, c in s['fitted_on'].items())}"
-                f": {s['reproj_px']:.1f} px" for s in repeatability["seatings"])
             warnings.append(
                 f"the ring at {labels[r]} degrees does not repeat: its {got['n']} repeated "
                 f"stop(s) landed {got['object_rms_mm']:.1f} mm from their first visits at the "
@@ -4436,13 +4623,17 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
                    "camera on it, sat differently, which no encoder sees. " if sideways else
                    "The turn is about the elevation axis: play in the elevation drive. ")
                 + f"One hinge fitted with {tried}. The machine is fitted on that ring's "
-                f"{choice[r]} visits; the other photographs of it are excluded")
+                f"{choice[r]} visits; the other photographs of it are excluded"
+                + ("" if choice[r] == "repeat" else
+                   ". The repeats came later, so the arm's correction there is fitted on them" if fix
+                   else ". The repeats came later: the machine does not have the arm where it was "
+                   "last seen, so calibrate again"))
 
     rings = {}
     for r in range(len(labels)):
         mine = [i for i in range(n) if ring_no[i] == r]
-        used = [i for i in mine if i in use]
-        out_ = [i for i in mine if i not in use]
+        used = [i for i in mine if i in shown]
+        out_ = [i for i in mine if i not in shown]
         rings[str(labels[r])] = {
             "elevation_deg": round(float(el0[mine].mean()), 3), "photos": len(mine),
             "repeats": len(repeats[r]), "used": len(used),
@@ -4489,26 +4680,28 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
                         final_intr, cfg)
     warps.pop("per_frame", None)
 
-    # 6. the gate.
+    # 6. the gate. It judges the machine alone, without the arm's correction: a
+    # table with an entry at every ring would fit a camera that slipped between
+    # two of them as readily as an arm that bends.
     def per_deg(px):
         return math.degrees(math.atan(px / float(final_intr.fx)))
 
     limit_px = max(float(final_intr.fx) * math.tan(math.radians(gate.max_predict_deg)),
                    gate.free_ratio * rms_free)
-    held_px = holdout["overall"]["reproj_px"] if holdout else None
+    held_out = summarise(held_by_step[machine_terms]) if test else None
+    held_px = held_out["reproj_px"] if held_out else None
     k_el = float(full[o_m + 2])
     reasons = []
-    if rms_model > limit_px:
+    if rms_machine > limit_px:
         reasons.append(
-            f"under the machine model the photographs fit to {rms_model:.1f} px "
-            f"({per_deg(rms_model):.2f} deg at the camera) against a limit of {limit_px:.1f} px "
+            f"under the machine model the photographs fit to {rms_machine:.1f} px "
+            f"({per_deg(rms_machine):.2f} deg at the camera) against a limit of {limit_px:.1f} px "
             f"({gate.max_predict_deg:g} deg, or {gate.free_ratio:g} times the {rms_free:.1f} px "
             "of free poses): the model does not describe how this rig moves")
     if held_px is not None and held_px > limit_px:
         reasons.append(
             f"photographs held out of the fit are predicted to {held_px:.1f} px "
             f"({per_deg(held_px):.2f} deg), over the same limit of {limit_px:.1f} px")
-    held_out = holdout.get("overall") if holdout else None
     limit_mm = gate.max_holdout_pos * distance
     if held_out and (held_out["rot_rms_deg"] > gate.max_holdout_rot_deg
                  or held_out["pos_rms_mm"] > limit_mm):
@@ -4543,8 +4736,10 @@ def calibrate_rig(frames: Sequence[FrameObs], angles: dict[str, tuple[float, flo
                    "el_scale_off": gate.max_el_scale_off, "axis_mm": gate.max_axis_mm,
                    "aspect_off": gate.max_aspect_off, "camera_centre": _CAM_CENTRE_BOUND,
                    "camera_focal": _CAM_FOCAL_BOUND, "repeat_mm": gate.repeat_mm,
-                   "repeat_ratio": gate.repeat_ratio, "seating_gain": gate.seating_gain},
-        "measured": {"model_px": round(rms_model, 3), "model_deg": round(per_deg(rms_model), 4),
+                   "repeat_ratio": gate.repeat_ratio, "seating_gain": gate.seating_gain,
+                   "seating_tie": gate.seating_tie},
+        "measured": {"model_px": round(rms_machine, 3),
+                     "model_deg": round(per_deg(rms_machine), 4),
                      "holdout_px": held_px,
                      "holdout_deg": None if held_px is None else round(per_deg(held_px), 4),
                      "holdout_pos_mm": held_out["pos_rms_mm"] if held_out else None,

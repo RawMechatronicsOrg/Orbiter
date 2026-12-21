@@ -32,14 +32,15 @@ const CAL_PRESETS: ReadonlyArray<readonly [CalPreset, string, string]> = [
   [
     'full',
     'Full',
-    '3 elevation rings (25° / 45° / 65°) × 12 azimuths, then 4 stops again — 40 photos. ' +
-      'The calibration to keep.',
+    '6 elevation rings (25° to 65°) × 6 azimuths, then a stop of each ring again — ' +
+      '42 photos. The calibration to keep.',
   ],
   [
     'quick',
     'Quick',
     '2 rings (30° / 55°) × 8 azimuths, then 2 stops again — 18 photos. A check that ' +
-      'everything works; less to hold the result against.',
+      'everything works; less to hold the result against, and the arm is corrected at ' +
+      'two elevations instead of six.',
   ],
 ];
 
@@ -339,6 +340,39 @@ const Heading = ({ children }: { children: string }) => (
   <div className="mb-0.5 mt-2 text-[11px] uppercase tracking-[0.1em] text-inkdim">{children}</div>
 );
 
+/** How the arm really stands at each calibrated elevation, against the one
+ *  hinge of the machine above: the table every camera pose is corrected by. */
+function ArmCorrection({ table }: { table: Obj | null }) {
+  const els = arr(table?.el_deg);
+  if (els.length === 0) return <Row label="arm correction">none carried</Row>;
+  const triple = (v: unknown) => arr(v).map((x) => fixed(x, 2)).join('  ');
+  return (
+    <>
+      <div className="mt-1 text-[11px] text-inkmute">
+        Arm correction by elevation, x y z (out along the arm, along the elevation axis, up)
+      </div>
+      <table className="w-full font-mono text-[11px]">
+        <thead>
+          <tr className="text-left text-inkmute">
+            <th className="font-normal">el</th>
+            <th className="font-normal">turn °</th>
+            <th className="font-normal">shift mm</th>
+          </tr>
+        </thead>
+        <tbody>
+          {els.map((el, i) => (
+            <tr key={String(el)} className="whitespace-pre text-ink">
+              <td className="pr-2">{fixed(el, 1)}°</td>
+              <td className="pr-2">{triple(arr(table?.rot_deg)[i])}</td>
+              <td>{triple(arr(table?.shift_mm)[i])}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
 function Progress({ progress }: { progress: Obj | null }) {
   if (!progress) return null;
   const phase = String(progress.phase ?? '');
@@ -507,16 +541,17 @@ function Report({ report }: { report: Obj }) {
       <Row label="AZ harmonics">
         {harmonics.length > 0 ? harmonics.map((v) => fixed(v, 3)).join(' ') + ' °' : 'not solved'}
       </Row>
+      <ArmCorrection table={obj(machine?.arm_correction)} />
       {arr(report.ladder).length > 0 && (
         <div className="mt-1 text-[11px] text-inkmute">
-          Held-out error as terms are added:{' '}
+          Held-out error with each set of terms:
           {arr(report.ladder)
             .map(obj)
-            .map(
-              (row) =>
-                `${arr(row?.terms).map(String).join('+') || 'bare rig'} ${fixed(row?.pos_rms_mm, 2)} mm`,
-            )
-            .join(' → ')}
+            .map((row, i) => (
+              <div key={`rung${i}`}>
+                {arr(row?.terms).map(String).join(' + ') || 'bare rig'}: {fixed(row?.pos_rms_mm, 2)} mm
+              </div>
+            ))}
         </div>
       )}
 

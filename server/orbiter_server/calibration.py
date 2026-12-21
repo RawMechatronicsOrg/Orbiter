@@ -10,11 +10,13 @@ takes one photograph at each stop. Then one solve — `markermap.core.calibrate_
   * where every tile is (the tile map),
   * the camera's intrinsics, from a starting point,
   * the machine: the camera's mount on the arm, the table axis, the tilt of
-    the elevation axis, the EL encoder's scale (and, when enabled, the AZ
-    encoder's harmonics).
+    the elevation axis, the EL encoder's scale and, when enabled, the AZ
+    encoder's harmonics,
+  * the arm's correction: how the arm really stands at each elevation, against
+    that machine's one hinge.
 
 The machine comes out in the parametrisation this server already scans with
-(`T_world<-camera = Az_C(az') . T_rocker . El(el') . X`, geom/rig.py), under the
+(`T_world<-camera = Az_C(az') . D(el) . T_rocker . El(el') . X`, geom/rig.py), under the
 model's own field names, so applying a result is writing those fields: the
 scan loop, the scene and the SfM export read them as before. The one new
 field is `calib_map_world` — the tile map's placement in the world — which
@@ -118,13 +120,16 @@ _TYPICAL_F_OVER_LONG_SIDE = 0.70
 #: tiles show is replaced by the tiles' before detection is trusted.
 _FOCAL_FAR = 0.10
 
-#: The sweeps on offer. `full` is the recommended set — three elevation rings
-#: at the ends and the middle of the working range, twelve azimuths on each,
-#: four stops repeated: the third ring is what lets the EL scale and the
-#: elevation axis be checked rather than only fitted, the full turn is what
-#: shows the table axis. `quick` is the least that is still worth solving.
+#: The sweeps on offer. `full` is the recommended set. What the arm does beside
+#: turning about its hinge depends on the elevation, not on the azimuth, so the
+#: photographs go into elevations: six rings over the working range, each an
+#: entry of the arm's correction, with six azimuths on each. Every other ring
+#: stands between the azimuths of its neighbours, which is twelve round the
+#: turn for the table's axis and encoder. One stop of every ring is repeated:
+#: a ring whose repeats land elsewhere is one the arm did not come back to.
+#: `quick` is the least that is still worth solving.
 PRESETS: dict[str, dict[str, Any]] = {
-    "full": {"rings": (25.0, 45.0, 65.0), "azimuths": 12, "repeats": 4},
+    "full": {"rings": (25.0, 33.0, 41.0, 49.0, 57.0, 65.0), "azimuths": 6, "repeats": 6},
     "quick": {"rings": (30.0, 55.0), "azimuths": 8, "repeats": 2},
 }
 
@@ -220,7 +225,7 @@ class Stop:
 
     az: float
     el: float
-    #: Reach it by way of a point short of it in both axes (see `_go`).
+    #: Reach it by way of a point short of it in both axes (see `way_to`).
     approach: bool
     #: A second visit to a stop already photographed.
     repeat: bool = False
@@ -228,34 +233,42 @@ class Stop:
 
 def plan_stops(preset: str) -> list[Stop]:
     """The stops of a sweep, in order: ring by ring from the lowest, each ring
-    once round in rising azimuth, then the repeats."""
+    once round in rising azimuth, every other ring half a step on; then the
+    repeats."""
     if preset not in PRESETS:
         raise CalibrationRefused(
             f"unknown sweep {preset!r}; there are: {', '.join(PRESETS)}")
     spec = PRESETS[preset]
     rings, n = spec["rings"], int(spec["azimuths"])
     step = 360.0 / n
-    stops = [Stop(_AZ_OFFSET_DEG + i * step, el, approach=(i == 0))
-             for el in rings for i in range(n)]
+
+    def azimuth(ring: int, i: int) -> float:
+        return _AZ_OFFSET_DEG + (i + 0.5 * (ring % 2)) * step
+
+    stops = [Stop(azimuth(ring, i), el, approach=(i == 0))
+             for ring, el in enumerate(rings) for i in range(n)]
     # Repeats: spread over the rings and round the turn, each approached the
     # way a ring's first stop is.
     for k in range(int(spec["repeats"])):
-        el = rings[k % len(rings)]
-        az = _AZ_OFFSET_DEG + ((k * n) // spec["repeats"]) * step
-        stops.append(Stop(az, el, approach=True, repeat=True))
+        ring = k % len(rings)
+        stops.append(Stop(azimuth(ring, (k * n) // spec["repeats"]), rings[ring],
+                          approach=True, repeat=True))
     for s in stops:
         if not EL_MIN <= s.el <= EL_MAX:
             raise CalibrationRefused(f"a stop at elevation {s.el:g} is outside the EL travel")
     return stops
 
 
+def way_to(stop: Stop) -> list[tuple[float, float]]:
+    """The moves to a stop, (az, el) each: from below in both axes when it
+    asks for that."""
+    short = [((stop.az - _APPROACH_DEG) % 360.0, max(stop.el - _APPROACH_DEG, EL_MIN))]
+    return (short if stop.approach else []) + [(stop.az, stop.el)]
+
+
 async def _go(stop: Stop) -> None:
-    """Move to a stop, arriving from below in both axes when asked to."""
-    if stop.approach:
-        await esp.move_and_await(
-            azimuth_deg=(stop.az - _APPROACH_DEG) % 360.0,
-            elevation_deg=max(stop.el - _APPROACH_DEG, EL_MIN), timeout_ms=30000)
-    await esp.move_and_await(azimuth_deg=stop.az, elevation_deg=stop.el, timeout_ms=30000)
+    for az, el in way_to(stop):
+        await esp.move_and_await(azimuth_deg=az, elevation_deg=el, timeout_ms=30000)
 
 
 def _ui_log(level: str, msg: str) -> None:
@@ -553,6 +566,7 @@ def report_of(cal: mm.RigCalibration, info: dict[str, Any], visits: list[dict[st
             "turntable_cx_mm": float(m.turntable_axis[0]),
             "rocker_tilt_deg": tilt,
             "el_encoder_scale": m.el_encoder_scale,
+            "arm_correction": m.arm_correction,
             "az_harmonics_deg": m.az_encoder_correction,
             "camera_on_arm_mm": [float(v) for v in m.calib_extrinsic["t"]],
             "sigma": {k: float(f"{v:.4g}") for k, v in cal.sigma.items()},
@@ -595,6 +609,7 @@ def apply(cal: mm.RigCalibration, report: dict[str, Any], zeros: dict[str, float
         rocker_correction=m.rocker_correction,
         az_encoder_correction=m.az_encoder_correction,
         el_encoder_scale=m.el_encoder_scale,
+        arm_correction=m.arm_correction,
         camera_fx=m.camera_fx, camera_fy=m.camera_fy,
         camera_cx=m.camera_cx, camera_cy=m.camera_cy,
         camera_distortion=[float(v) for v in m.camera_distortion],
@@ -1043,10 +1058,57 @@ def rig_model() -> mm.RigModel | None:
                                if settings.az_harmonic_enabled and model.az_encoder_correction
                                else None),
         el_encoder_scale=model.el_encoder_scale,
+        arm_correction=model.arm_correction,
         camera_fx=model.camera_fx, camera_fy=model.camera_fy,
         camera_cx=model.camera_cx, camera_cy=model.camera_cy,
         camera_distortion=list(model.camera_distortion or [0.0] * 5),
         group=str((model.calib_map or {}).get("name", model.calib_group)))
+
+
+@dataclass(frozen=True)
+class Look:
+    """One photograph at the rig's present pose, and the camera located from
+    the tiles in it."""
+
+    photo: bytes
+    az: float                       # encoder angles as it was asked for
+    el: float
+    tile_map: mm.MarkerMap
+    loc: mm.Localization | None
+    #: Why there is no `loc`.
+    why: str = ""
+    #: The tiles as they were seen, when the photograph could be read.
+    frame: mm.FrameObs | None = None
+
+
+async def look(rig: mm.RigModel) -> Look:
+    """Photograph the platform where the rig stands (no move) and locate the
+    camera on the calibration's tile map. A camera that gives no photograph
+    raises `camera_io.CameraError`."""
+    import cv2
+
+    az, el = float(model.az), float(model.el)
+    raw, _record = await camera_io.fetch_photo_with_record()
+    size, intr = model.calib_image_size, rig.intrinsics
+    tile_map = mm.MarkerMap.from_json(model.calib_map)
+
+    def locate() -> tuple[mm.Localization | None, str, mm.FrameObs | None]:
+        # Decoded as the solve decoded its photographs (`cv2.imread`: an EXIF
+        # orientation tag is applied): the calibration is for that image.
+        image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
+        if image is None:
+            return None, "the photograph could not be read", None
+        if size and [image.shape[1], image.shape[0]] != list(size):
+            return None, (f"the photograph is {image.shape[1]}x{image.shape[0]}, the "
+                          f"calibration is for {size[0]}x{size[1]}"), None
+        frame = mm.detect_frame(image, intr, tile_map.config(), name="now")
+        loc = mm.localize(frame, tile_map, intr)
+        return loc, "" if loc is not None else (
+            f"no tiles seen @ az {az:.0f}° el {el:.0f}° — the platform's tiles must be in view"
+        ), frame
+
+    loc, why, frame = await asyncio.to_thread(locate)
+    return Look(photo=raw, az=az, el=el, tile_map=tile_map, loc=loc, why=why, frame=frame)
 
 
 async def test_accuracy() -> dict[str, Any]:
@@ -1056,8 +1118,6 @@ async def test_accuracy() -> dict[str, Any]:
     and degrees — is how far the prediction is off right here. Needs the
     tiles in view, so an empty or nearly empty platform. Sets
     `model.calib_test_msg` (timestamped, so the UI always sees a new value)."""
-    import cv2
-
     stamp = datetime.now().strftime("%H:%M:%S")
 
     def say(level: str, text: str, **extra: Any) -> dict[str, Any]:
@@ -1072,31 +1132,11 @@ async def test_accuracy() -> dict[str, Any]:
     busy = model.busy_reason()
     if busy:
         return say("W", f"not now: {busy}.", located=False)
-    az, el = float(model.az), float(model.el)
-    raw, _record = await camera_io.fetch_photo_with_record()
-    # Decoded as the solve decoded its photographs (`cv2.imread`: an EXIF
-    # orientation tag is applied): the calibration is for that image.
-    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
-    if image is None:
-        return say("W", "the photograph could not be read.", located=False)
-    size = model.calib_image_size
-    if size and [image.shape[1], image.shape[0]] != list(size):
-        return say("W", f"the photograph is {image.shape[1]}x{image.shape[0]}, the "
-                        f"calibration is for {size[0]}x{size[1]}.", located=False)
-    tile_map = mm.MarkerMap.from_json(model.calib_map)
-    intr = rig.intrinsics
-
-    def locate() -> Any:
-        frame = mm.detect_frame(image, intr, tile_map.config(), name="now")
-        return mm.localize(frame, tile_map, intr)
-
-    loc = await asyncio.to_thread(locate)
+    seen = await look(rig)
+    az, el, loc = seen.az, seen.el, seen.loc
     if loc is None:
-        return say("W", f"no tiles seen @ az {az:.0f}° el {el:.0f}° — the check needs "
-                        "the platform's tiles in view.", located=False)
-    R, t = rig.camera_from_map(az, el)
-    delta_mm = float(np.linalg.norm(R.T @ t - np.asarray(loc.R).T @ np.asarray(loc.t)))
-    delta_deg = float(mm._angle_deg(R, np.asarray(loc.R)))
+        return say("W", f"{seen.why}.", located=False)
+    _mount, delta_mm, delta_deg = rig.seat(az, el, loc.R, loc.t)
     weak = f" (weak: {'; '.join(loc.reasons)})" if loc.weak else ""
     return say("I", f"@ az {az:.0f}° el {el:.0f}°: Δpos {delta_mm:.2f} mm · "
                     f"Δrot {delta_deg:.3f}°{weak}",

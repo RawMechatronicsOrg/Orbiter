@@ -27,14 +27,21 @@ class Settings(BaseSettings):
     camera_url: str = ""
 
     # AZ-encoder harmonic correction — calibration "stage B" (1st+2nd harmonic
-    # of the AS5600 reading). DISABLED by default: on the reference rig the
-    # solved coefficients pinned to their ±bound (over-fit, absorbing unmodeled
-    # error), and a ~10° correction is really a magnet-mounting problem, not an
-    # encoder-model one. With it off, calibration solves no harmonic and any
-    # stored one is ignored everywhere (viz, capture poses, accuracy test).
-    # Re-enable via ORBITER_AZ_HARMONIC_ENABLED=true after the AS5600 magnet is
-    # reseated and a fresh calibration is validated.
-    az_harmonic_enabled: bool = False
+    # of the AS5600 reading). The calibration carries the harmonics only when
+    # the held-out photographs say they help ("auto"). With it off, calibration
+    # solves no harmonic and any stored one is ignored everywhere (viz, capture
+    # poses, accuracy test).
+    #
+    # On by default since 2026-11-22. It was off because on the earlier rig the
+    # coefficients pinned to their ±bound (a ~10° correction: a magnet-mounting
+    # problem, not an encoder model). The tile-map calibrations of 2026-11-19
+    # solved again with it: the 1st harmonic is 0.45°, the 2nd about 0.1°,
+    # the same in both runs and nowhere near a bound; the held-out camera
+    # position went from 1.77 to 0.51 mm, and on the stops of 27 scans the
+    # machine model's error (a scan's constant offset aside) from 1.45 to
+    # 0.50 mm. Turn it off (ORBITER_AZ_HARMONIC_ENABLED=false) if a solve pins
+    # a coefficient to its bound again.
+    az_harmonic_enabled: bool = True
 
     # Scan loop timing (scan_task.py).
     #

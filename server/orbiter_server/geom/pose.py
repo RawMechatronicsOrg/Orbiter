@@ -9,8 +9,8 @@ Two pose models:
   * compute_camera_pose   — 4-param tape-measure model (position + optical axis,
     no roll).
   * compute_camera_pose_x — full 6-DOF model from a calibrated mount transform X.
-    `T_cam->world = Az_C(az)·El(el)·X`, evaluated through the `rig.py` frame
-    graph (pytransform3d).
+    `T_cam->world = Az_C(az)·D(el)·El(el)·X`, evaluated through the `rig.py`
+    frame graph (pytransform3d).
 `camera_pose_at` picks X when available, else the manual model.
 """
 
@@ -26,13 +26,14 @@ from .rig import (
     FRAME_AZ,
     FRAME_CAMERA,
     FRAME_CAMERA_OBJ,
+    ArmCorrection,
     MountTransform,
     build_rig_graph,
 )
 from .transforms import RX180, Quat, Vec3, homogeneous, matrix_to_quat, quat_to_matrix
 
 __all__ = [
-    "Vec3", "Quat", "MountTransform", "Pose", "GeomParams",
+    "Vec3", "Quat", "ArmCorrection", "MountTransform", "Pose", "GeomParams",
     "compute_camera_pose", "compute_camera_pose_x", "camera_pose_at",
     "turntable_split_at",
 ]
@@ -65,14 +66,18 @@ class GeomParams:
     # refine; used only on the calibrated path. See rig.build_rig_graph.
     rocker: MountTransform | None = None
     # AZ-encoder harmonic correction in degrees, matching calibration's
-    # `az_encoder_corrected` (THE canonical definition): a 2-tuple (a_c, a_s)
-    # is first-harmonic only; a 4-tuple (a_c1, a_s1, a_c2, a_s2) adds the
-    # second harmonic. Applied on the calibrated path before the frame graph
+    # `az_encoder_corrected` (THE canonical definition): a 2-tuple (a_s1, a_c1)
+    # — az + a_s1·sin(az) + a_c1·cos(az) — is first-harmonic only; a 4-tuple
+    # (a_s1, a_c1, a_s2, a_c2) adds the second harmonic. Applied on the calibrated path before the frame graph
     # is built. None = encoder taken as exact.
     az_harm: tuple[float, ...] | None = None
     # EL encoder scale k (el_true = k·el); None = exact. Applied alongside
     # az_harm on the calibrated path.
     el_scale: float | None = None
+    # What the arm does beside turning about its hinge, as the calibration
+    # measured it; used only on the calibrated path. See rig.ArmCorrection.
+    # None = an arm that is one hinge.
+    arm_correction: ArmCorrection | None = None
 
 
 def _js_round(x: float, decimals: int) -> float:
@@ -151,12 +156,15 @@ def compute_camera_pose_x(
     x: MountTransform,
     turntable_axis: tuple[float, float] | None = None,
     rocker: MountTransform | None = None,
+    correction: MountTransform | None = None,
 ) -> Pose:
     """Full 6-DOF pose from the calibrated mount transform X, via the rig graph.
-    `T_cam->world = Az_C(az)·T_rocker·El(el)·X` — Az_C rotates about the
+    `T_cam->world = Az_C(az)·D·T_rocker·El(el)·X` — Az_C rotates about the
     vertical line through the turntable axis; `rocker` is the solved EL-axis
-    tilt/offset correction (None = ideal axis)."""
-    graph = build_rig_graph(az_deg, el_deg, x, turntable_axis, rocker=rocker)
+    tilt/offset correction (None = ideal axis), `correction` the arm's own at
+    this elevation (None = an arm that is one hinge)."""
+    graph = build_rig_graph(az_deg, el_deg, x, turntable_axis, rocker=rocker,
+                            correction=correction)
     c = np.asarray(graph.position(FRAME_CAMERA), dtype=float)
     optical = graph.rotation(FRAME_CAMERA) @ np.array([0.0, 0.0, 1.0])
     r = max(float(np.linalg.norm(c)), 1.0)
@@ -201,6 +209,11 @@ def _level_camera_quat(camera: Vec3, look_at: Vec3) -> Quat:
     return matrix_to_quat(rot)
 
 
+def _arm_correction_at(el_deg: float, geom: GeomParams) -> MountTransform | None:
+    """The arm's correction at an elevation as the encoder READS it."""
+    return None if geom.arm_correction is None else geom.arm_correction.at(el_deg)
+
+
 def _calibrated_angles(az_deg: float, el_deg: float, geom: GeomParams) -> tuple[float, float]:
     """Encoder angles with the calibrated path's corrections applied: the AZ
     harmonics and the EL scale."""
@@ -223,9 +236,10 @@ def camera_pose_at(az_deg: float, el_deg: float, geom: GeomParams) -> Pose:
     present (exact, roll included), else the manual model with a level-camera
     roll assumption."""
     if geom.extrinsic is not None:
+        correction = _arm_correction_at(el_deg, geom)
         az_deg, el_deg = _calibrated_angles(az_deg, el_deg, geom)
         return compute_camera_pose_x(
-            az_deg, el_deg, geom.extrinsic, geom.turntable_axis, geom.rocker,
+            az_deg, el_deg, geom.extrinsic, geom.turntable_axis, geom.rocker, correction,
         )
     p = compute_camera_pose(
         az_deg, el_deg,
@@ -257,7 +271,8 @@ def turntable_split_at(
     if geom.extrinsic is not None:
         az_c, el_c = _calibrated_angles(az_deg, el_deg, geom)
         graph = build_rig_graph(az_c, el_c, geom.extrinsic,
-                                geom.turntable_axis, rocker=geom.rocker)
+                                geom.turntable_axis, rocker=geom.rocker,
+                                correction=_arm_correction_at(el_deg, geom))
         return graph.matrix(FRAME_AZ), graph.matrix(FRAME_CAMERA, FRAME_AZ)
 
     # Manual model: the azimuth spins about the world origin, so the base is

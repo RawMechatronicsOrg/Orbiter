@@ -3,28 +3,34 @@
 The kinematic chain of the turntable, described **once** and queried for any
 frame's pose:
 
-    world ──Az(az) about C──▶ az ──El(-el)──▶ el ──X──▶ camera ──RX180──▶ camera_obj
+    world ──Az(az) about C──▶ az ──D·El(-el)──▶ el ──X──▶ camera ──RX180──▶ camera_obj
 
   * `Az` is the azimuth rotation about the *vertical line through the
     turntable axis* `C = (cx, cy)` — so an eccentric board placement is
     handled exactly (`Translate(C)·Rz(az)·Translate(-C)`).
   * `El` is the elevation rotation about -Y.
+  * `D` is what the arm does beside that rotation, as the calibration measured
+    it at this elevation (`ArmCorrection`); identity for an arm that is one
+    hinge.
   * `X` is the constant camera mount transform (`MountTransform`), in the
     manual model derived from the arm/offset/tilt/pan parameters.
   * `camera` is the OpenCV camera frame (X right, Y down, Z forward);
     `camera_obj` is the three.js object frame the renderer wants.
 
-`T_cam->world = Az_C(az)·El(el)·X` — the same relation `pose.py` documents,
+`T_cam->world = Az_C(az)·D(el)·El(el)·X` — the same relation `pose.py` documents,
 now expressed as graph edges instead of hand-composed matrices.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 from pytransform3d.transform_manager import TransformManager
 from scipy.spatial.transform import Rotation
+
+from markermap.core import arm_correction_table
 
 from .transforms import (
     RX180,
@@ -73,6 +79,42 @@ class MountTransform:
         return cls(t=t, rvec=rvec)  # type: ignore[arg-type]
 
 
+@dataclass(frozen=True)
+class ArmCorrection:
+    """How the arm really stands at each elevation, against the one hinge the
+    model has: a small turn and shift of the whole arm, in the frame the table
+    turns in. A table over the elevation the encoder READS (before the EL
+    scale), as `markermap.core` solves it: straight lines between its entries,
+    the end entries held beyond them."""
+
+    el_deg: tuple[float, ...]        # rising
+    rot_deg: tuple[Vec3, ...]        # rotation vector at each, degrees
+    shift_mm: tuple[Vec3, ...]
+
+    def at(self, el_deg: float) -> MountTransform:
+        """The correction at one elevation reading."""
+        def value(rows: tuple[Vec3, ...], unit: float = 1.0) -> Vec3:
+            x, y, z = (unit * float(np.interp(el_deg, self.el_deg, column))
+                       for column in zip(*rows))
+            return (x, y, z)
+
+        return MountTransform(t=value(self.shift_mm),
+                              rvec=value(self.rot_deg, math.pi / 180.0))
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "ArmCorrection | None":
+        """Build from the persisted `{"el_deg", "rot_deg", "shift_mm"}` form
+        (`arm_correction`). None → None: an arm that is one hinge. A table
+        that cannot be used raises ValueError (see `arm_correction_table`)."""
+        table = arm_correction_table(d)
+        if table is None:
+            return None
+        el, rows = table
+        return cls(el_deg=tuple(el.tolist()),
+                   rot_deg=tuple(map(tuple, np.degrees(rows[:, :3]).tolist())),
+                   shift_mm=tuple(map(tuple, rows[:, 3:].tolist())))
+
+
 class RigGraph:
     """Thin query wrapper around a `TransformManager`. Every accessor takes a
     frame name (see the `FRAME_*` constants) and an optional reference frame."""
@@ -114,6 +156,7 @@ def build_rig_graph(
     turntable_axis: tuple[float, float] | None = None,
     board: MountTransform | None = None,
     rocker: MountTransform | None = None,
+    correction: MountTransform | None = None,
 ) -> RigGraph:
     """Build the rig frame graph at a given encoder pose.
 
@@ -129,6 +172,9 @@ def build_rig_graph(
     commute with the azimuth spin and are absorbed by the board placement;
     ry is an EL-zero shift and py lies along the EL axis — both absorbed by
     the camera mount. None = the ideal axis (legacy behaviour, exact).
+
+    `correction` is the arm's correction at this elevation
+    (`ArmCorrection.at`); it moves the arm as a whole, before the rocker.
     """
     tm = TransformManager(strict_check=False)
 
@@ -137,6 +183,8 @@ def build_rig_graph(
     el_edge = homogeneous(el_matrix(el_deg), (0.0, 0.0, 0.0))
     if rocker is not None:
         el_edge = rocker.as_matrix() @ el_edge
+    if correction is not None:
+        el_edge = correction.as_matrix() @ el_edge
     tm.add_transform(FRAME_EL, FRAME_AZ, el_edge)
     tm.add_transform(FRAME_CAMERA, FRAME_EL, mount.as_matrix())
     tm.add_transform(FRAME_CAMERA_OBJ, FRAME_CAMERA,

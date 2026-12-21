@@ -21,7 +21,7 @@ import numpy as np
 from geom.machine_model import Cylinder, compute_rig
 from config import settings
 from geom.pose import GeomParams, camera_pose_at
-from geom.rig import MountTransform
+from geom.rig import ArmCorrection, MountTransform
 from geom.rig_model import load_rig, to_three_name
 from geom.scan_path import plan_scan_path
 from live_cloud import cloud, platform_positions
@@ -157,6 +157,7 @@ def _geom_params(model: ModelState) -> GeomParams:
                  if settings.az_harmonic_enabled
                  and getattr(model, "az_encoder_correction", None) else None),
         el_scale=getattr(model, "el_encoder_scale", None),
+        arm_correction=ArmCorrection.from_dict(getattr(model, "arm_correction", None)),
     )
 
 
@@ -301,6 +302,7 @@ def build_scene(model: ModelState) -> list[Node]:
         extrinsic=_geom_params(model).extrinsic,
         turntable_axis=_geom_params(model).turntable_axis,
         rocker=_geom_params(model).rocker,
+        arm_correction=_geom_params(model).arm_correction,
     )
 
     cam_math = np.asarray(rig.camera_pos, dtype=float)

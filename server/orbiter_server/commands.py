@@ -408,7 +408,7 @@ async def _cmd_calibrate_geometry(args: dict[str, Any]) -> dict[str, Any]:
 
     Body fields (all optional):
       * `preset` (`"full"` | `"quick"`, default `"full"`) — the sweep:
-        three elevation rings by twelve azimuths plus repeats, or the least
+        six elevation rings by six azimuths plus repeats, or the least
         that is still worth solving (see `calibration.PRESETS`).
       * `run` (str) — instead of sweeping, solve the saved run of this name
         again: the bare name of its folder under `{storage}/calibrations`.

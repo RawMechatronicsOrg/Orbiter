@@ -255,10 +255,14 @@ def test_the_run_recovers_the_machine(solved: dict[str, Any]) -> None:
     machine = report["machine"]
     assert report["ok"] is True and report["applied"] is True
     assert machine["terms"] == ["axis", "rocker", "el_scale"]
+    # This arm is one hinge, and a table of corrections buys it nothing.
+    assert machine["arm_correction"] is None and solved["model"]["arm_correction"] is None
     assert machine["turntable_cx_mm"] == pytest.approx(truth["cx"], abs=1.0)
     assert machine["rocker_tilt_deg"] == pytest.approx(math.degrees(truth["rx"]), abs=0.2)
     assert machine["el_encoder_scale"] == pytest.approx(truth["k"], abs=3e-3)
-    assert machine["az_harmonics_deg"] is None       # not enabled, so not solved
+    # Enabled, so tried; the true machine has none, and the held-out photographs
+    # do not get better with them, so they are not carried.
+    assert machine["az_harmonics_deg"] is None
     assert np.allclose(machine["camera_on_arm_mm"], truth["X_t"], atol=2.0)
     # The camera, from a field-of-view guess alone.
     cam = report["camera"]
@@ -346,7 +350,10 @@ def test_the_report_says_how_far_to_trust_it(solved: dict[str, Any]) -> None:
     assert overall["n"] >= 2 and overall["pos_rms_mm"] < 1.0 and overall["rot_rms_deg"] < 0.1
     assert set(report["holdout"]["rings"]) == {"30", "55"}        # per elevation ring
     assert [row["terms"] for row in report["ladder"]] == [
-        [], ["axis"], ["axis", "rocker"], ["axis", "rocker", "el_scale"]]
+        [], ["axis"], ["axis", "rocker"], ["axis", "rocker", "el_scale"],
+        ["axis", "rocker", "el_scale", "az_harmonics"],
+        ["axis", "rocker", "el_scale", "arm_correction"],
+        ["axis", "rocker", "el_scale", "az_harmonics", "arm_correction"]]
     assert report["frame_warps"]["frames_tested"] >= 10
     assert report["photos"] == {"planned": 18, "taken": 18, "used": 18,
                                 "lost": [], "not_used": []}
@@ -426,7 +433,7 @@ def test_every_stop_is_approached_from_the_same_side(solved: dict[str, Any]) -> 
     stops = calibration.plan_stops("quick")
     assert len(stops) == 18 and sum(s.repeat for s in stops) == 2
     assert {s.el for s in stops} == {30.0, 55.0}
-    assert all(15.0 <= s.az <= 345.0 for s in stops)      # none on the 0/360 seam
+    assert all(15.0 <= s.az <= 352.5 for s in stops)      # none on the 0/360 seam
     # The move that reaches a stop always comes from a smaller azimuth and a
     # lower (or equal) elevation, with no wrap in between.
     arrivals = [i for i, m in enumerate(bench.moves)
@@ -439,6 +446,20 @@ def test_every_stop_is_approached_from_the_same_side(solved: dict[str, Any]) -> 
     lines = (solved["run_dir"] / "poses.csv").read_text(encoding="utf-8").splitlines()
     assert lines[0] == "image,az,el" and len(lines) == 19
     assert lines[1] == "000.jpg,15.0000,30.0000"
+
+
+def test_the_full_sweep_spends_its_photographs_on_elevations() -> None:
+    """Six rings, each enough for an entry of the arm's correction and one of
+    its stops visited twice; twelve azimuths between them."""
+    stops = calibration.plan_stops("full")
+    first, again = stops[:36], stops[36:]
+    rings = sorted({s.el for s in stops})
+    assert len(stops) == 42 and rings == [25.0, 33.0, 41.0, 49.0, 57.0, 65.0]
+    assert all(sum(s.el == el for s in first) == 6 for el in rings)
+    assert len({s.az for s in first}) == 12 and all(15.0 <= s.az <= 345.0 for s in stops)
+    assert [s.el for s in again] == rings and all(s.repeat and s.approach for s in again)
+    assert {(s.az, s.el) for s in again} <= {(s.az, s.el) for s in first}
+    assert len({s.az for s in again}) >= 4            # not all the repeats at one azimuth
 
 
 def test_the_run_leaves_what_the_cli_needs_to_solve_it_again(solved: dict[str, Any]) -> None:

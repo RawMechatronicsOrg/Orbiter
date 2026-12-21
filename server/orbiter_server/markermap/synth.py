@@ -113,14 +113,16 @@ def platform_tiles(rng, n=7, radius=106.0, spec=mm.PLATFORM):
     return poses
 
 
-def rig_truth(harmonics=True):
+def rig_truth(harmonics=True, arm=None):
     """A machine in the server's parametrisation, with every correction term
     non-zero: the mount a little off square, the table axis 3 mm from the
     elevation axis, that axis half a degree out of level, an EL encoder that
-    reads 1.2 % short and an AZ encoder with both harmonics."""
+    reads 1.2 % short and an AZ encoder with both harmonics. The arm is one
+    hinge unless given `arm`: elevation as read -> what the arm does there
+    beside turning about it, a rotation vector in radians and a shift in mm."""
     return dict(X_r=mm._log(mm._exp(np.array([0.02, -0.03, 0.01])) @ LOOKING_IN),
                 X_t=np.array([430.0, 6.0, -4.0]), cx=3.0, rx=math.radians(0.5), k=1.012,
-                harm=[0.4, -0.3, 0.2, 0.1] if harmonics else [0.0] * 4)
+                harm=[0.4, -0.3, 0.2, 0.1] if harmonics else [0.0] * 4, arm=arm)
 
 
 def rig_world(rng, n=5, spec=mm.PLATFORM):
@@ -133,6 +135,7 @@ def rig_world(rng, n=5, spec=mm.PLATFORM):
 
 def rig_camera_at(truth, az, el):
     """world -> camera at the encoder READINGS (az, el), by the true machine."""
+    beside = None if truth["arm"] is None else ([el], [truth["arm"](el)])
     R, t = mm._rig_camera_from_map([az], [el], truth["X_r"], truth["X_t"], *IDENT,
-                                   truth["cx"], truth["rx"], truth["k"], truth["harm"])
+                                   truth["cx"], truth["rx"], truth["k"], truth["harm"], beside)
     return R[0], t[0]

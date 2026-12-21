@@ -171,9 +171,9 @@ One algorithm everywhere: the marker map of ChArUco tiles
 single-board hand-eye calibration is gone.
 
 `calibrate_geometry` (`calibration.py`; Machine config → Step 4 in the UI)
-drives the rig over the **empty platform** — `full`: elevation rings 25° /
-45° / 65° × 12 azimuths and 4 stops again (40 photos); `quick`: 30° / 55° ×
-8 and 2 again (18) — arriving at every stop from the same side, photographs
+drives the rig over the **empty platform** — `full`: six elevation rings from
+25° to 65° × 6 azimuths and a stop of each again (42 photos); `quick`: 30° /
+55° × 8 and 2 again (18) — arriving at every stop from the same side, photographs
 the tiles with the configured camera, records the encoder angles, and calls
 `markermap.core.calibrate_rig`, which solves the machine and the camera
 together. During the sweep the server holds the control lease and, on a rig
@@ -236,10 +236,19 @@ with the same arguments. `200 {"ok": true, "result": <report>}`; a refusal is
 
 The result lands in the model fields the scan loop already reads
 (`calib_extrinsic`, `turntable_axis`, `rocker_correction`,
-`el_encoder_scale`, `az_encoder_correction`, `camera_*`), plus the tile map
-(`calib_map`, and `calib_map_world`, its placement in the server's world).
-AZ harmonics are solved only with `ORBITER_AZ_HARMONIC_ENABLED` on —
-otherwise the scan loop would not apply what was fitted.
+`el_encoder_scale`, `az_encoder_correction`, `arm_correction`, `camera_*`), plus
+the tile map (`calib_map`, and `calib_map_world`, its placement in the
+server's world). `arm_correction` is how the arm really stands at each
+calibrated elevation, against the machine's one hinge: `{el_deg, rot_deg,
+shift_mm}`, a small turn and shift at every elevation ring, straight lines
+between them and the end entries held beyond. It is carried only when the
+held-out photographs are predicted better with it; `null` is an arm that moves
+as one hinge. The solver's gate judges the machine without it. A table in the
+saved state that cannot be used drops the whole calibration as the server
+starts, with an error in the log: without it every pose would be wrong.
+AZ harmonics are solved only with `ORBITER_AZ_HARMONIC_ENABLED` on (the
+default) — otherwise the scan loop would not apply what was fitted — and
+kept only when the held-out photographs say they help.
 
 The tiles are a setting, `model.landmark_groups` (`set_landmark_groups`;
 Machine config → Step 3): dictionary, id range, tile layout, sizes as

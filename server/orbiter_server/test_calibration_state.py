@@ -8,13 +8,22 @@ describes another rig, and `reset_calibration` is the way back to the CAD.
 from __future__ import annotations
 
 import asyncio
+import json
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
+import calibration
 import commands
 import scan_task
+import scene_graph
+import sfm_export
 from config import settings
+from geom.pose import camera_pose_at, turntable_split_at
 from geom.rig_model import rig_identity
+from geom.transforms import RX180, quat_to_matrix
+from markermap import core as mm
 from orbiter_model import (
     CALIBRATION_FIELDS,
     ModelState,
@@ -41,6 +50,8 @@ def _calibrated(state: ModelState, rig: str | None) -> None:
         calib_report={"ok": True},
         rocker_correction={"rvec": [0.01, 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
         el_encoder_scale=1.02, az_encoder_correction=[0.1, 0.2],
+        arm_correction={"el_deg": [25.0], "rot_deg": [[0.1, 0.0, 0.0]],
+                        "shift_mm": [[0.0, 0.5, 0.0]]},
         calib_test_msg="dR 0.1 deg", camera_fx=1234.0,
     )
 
@@ -89,6 +100,81 @@ def test_reset_command_and_scan_guard(monkeypatch) -> None:
         assert model.arm_radius_mm == 0.0
     finally:
         model.reset_calibration()
+
+
+@pytest.mark.parametrize("correction", [None, {
+    "el_deg": [24.0, 44.0, 64.0],
+    "rot_deg": [[0.4, -0.1, 0.2], [0.1, 0.2, -0.3], [-0.6, 0.0, 0.1]],
+    "shift_mm": [[0.2, 0.9, 0.1], [0.0, 0.1, 0.4], [-0.3, -1.4, -0.2]],
+}], ids=["one hinge", "corrected arm"])
+def test_every_pose_is_the_solved_machines(monkeypatch, correction) -> None:
+    """A solved machine, applied, then read back by each of the places that
+    pose a camera from it - the scan loop, the scene, the COLMAP export, the
+    marker map's own model: all of them say what the solver said. A term lost
+    on the way to one of them leaves that one quietly wrong."""
+    monkeypatch.setattr(settings, "az_harmonic_enabled", True)
+    solved = mm.RigModel(
+        calib_extrinsic={"rvec": [1.37, -1.39, -1.15], "t": [242.0, 3.0, 17.0]},
+        calib_map_world={"rvec": [0.0, 0.0, 0.1], "t": [3.0, -2.0, -40.0]},
+        turntable_axis=(3.0, 0.0),
+        rocker_correction={"rvec": [0.012, 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
+        az_encoder_correction=[0.3, -0.2, 0.1, 0.05], el_encoder_scale=1.015,
+        arm_correction=correction, camera_fx=2771.0, camera_fy=2771.0, camera_cx=2040.0,
+        camera_cy=1530.0, camera_distortion=[0.0] * 5)
+    cal = SimpleNamespace(model=solved, map=SimpleNamespace(
+        to_json=lambda: {"name": "platform", "landmarks": []}))
+    camera = {k: getattr(model, k) for k in ("camera_fx", "camera_fy", "camera_cx", "camera_cy",
+                                             "camera_distortion", "calib_image_size")}
+    try:
+        calibration.apply(cal, {"camera": {"image_size": [4080, 3060]}}, None, None)
+        assert model.arm_correction == correction
+        state = model.to_dict()
+        assert state["arm_correction"] == correction
+        # Below the table of corrections, at an entry, between two, above it.
+        for az, el in ((0.0, 0.0), (40.0, 24.0), (211.0, 51.0), (300.0, 80.0)):
+            want = solved.world_from_camera(az, el)
+            np.testing.assert_allclose(calibration.rig_model().world_from_camera(az, el), want,
+                                       atol=1e-9)
+            for geom in (scan_task._geom_params(), scene_graph._geom_params(model),
+                         sfm_export._geom_params_from_state(state)):
+                pose = camera_pose_at(az, el, geom)
+                np.testing.assert_allclose(pose.camera_xyz_mm, want[:3, 3], atol=2e-3)
+                np.testing.assert_allclose(quat_to_matrix(pose.camera_quat) @ RX180,
+                                           want[:3, :3], atol=1e-5)
+                world_from_base, base_from_camera = turntable_split_at(az, el, geom)
+                np.testing.assert_allclose(world_from_base @ base_from_camera, want, atol=2e-3)
+        # The drawn camera too, at azimuth 0 and with the table's axis at the
+        # middle of the disc. It is drawn at the elevation as read: no scale.
+        solved.el_encoder_scale, solved.az_encoder_correction = None, None
+        model.update(el=25.0)
+        nodes = {n["id"]: n for n in scene_graph.build_scene(model)}
+        want = solved.world_from_camera(0.0, 25.0)[:3, 3] - [3.0, 0.0, 0.0]
+        np.testing.assert_allclose(nodes["rig_camera"]["transform"]["position"], want, atol=2e-3)
+    finally:
+        model.update(el=0.0, **camera)
+        model.reset_calibration()
+
+
+@pytest.mark.parametrize("table", [
+    {"el_deg": [25.0]}, {"el_deg": [45.0, 25.0], "rot_deg": [[0.0] * 3] * 2,
+                         "shift_mm": [[0.0] * 3] * 2}, "x"])
+def test_a_state_file_with_a_table_that_cannot_be_used_loads_uncalibrated(
+        tmp_path, caplog, table) -> None:
+    """The scene is built from the model as the server starts, so a table that
+    raises there would keep it from starting. Without the table every pose
+    would be wrong: the whole calibration goes, and the log says why."""
+    state = ModelState(rig_id="aaaa")
+    _calibrated(state, "aaaa")
+    assert ModelState.load().arm_correction == state.arm_correction
+    path = tmp_path / "orbiter_state.json"
+    path.write_text(json.dumps({**json.loads(path.read_text("utf-8")), "arm_correction": table}),
+                    "utf-8")
+    got = ModelState.load()
+    assert not got.calibrated and got.calibration_status == "none"
+    assert got.arm_correction is None and got.calib_extrinsic is None
+    assert got.camera_fx == 1234.0                # the camera's, not the mechanics'
+    assert "the arm's correction" in caplog.text and "Calibrate again" in caplog.text
+    scene_graph.build_scene(got)
 
 
 def test_a_re_zeroed_encoder_makes_the_calibration_stale() -> None:

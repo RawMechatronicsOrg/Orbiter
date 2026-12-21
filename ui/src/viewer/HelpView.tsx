@@ -146,7 +146,7 @@ export function HelpView() {
             tiles glued to the platform. The only thing you enter by hand is
             the <Tag>Tile map</Tag> — dictionary, marker ids, tile layout, the
             designed sizes and the print scale (printed ÷ designed). The{' '}
-            <Tag>Full</Tag> sweep (3 elevation rings × 12 azimuths, 40 photos)
+            <Tag>Full</Tag> sweep (6 elevation rings × 6 azimuths, 42 photos)
             is the one to keep; <Tag>Quick</Tag> (18 photos) is a check. The
             report under the button says how far to trust the result: the
             camera position predicted for photos the solve never saw, per

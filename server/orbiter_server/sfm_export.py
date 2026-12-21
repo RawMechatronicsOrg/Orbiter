@@ -41,7 +41,7 @@ from scipy.spatial.transform import Rotation
 
 import storage
 from config import settings
-from geom.pose import GeomParams, MountTransform, turntable_split_at
+from geom.pose import ArmCorrection, GeomParams, MountTransform, turntable_split_at
 from models import Capture, Manifest
 
 
@@ -340,6 +340,7 @@ def _geom_params_from_state(state: dict) -> GeomParams:
         rocker=MountTransform.from_dict(state.get("rocker_correction")),
         az_harm=tuple(harm) if settings.az_harmonic_enabled and harm else None,
         el_scale=state.get("el_encoder_scale"),
+        arm_correction=ArmCorrection.from_dict(state.get("arm_correction")),
     )
 
 

@@ -22,6 +22,7 @@ stream does not.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import tomllib
@@ -2321,30 +2322,38 @@ def rig_photos(truth, world, azs, els, noise_px, cfg, seed=0):
 
 
 def test_the_rig_model_is_the_servers_frame_graph():
-    """`T_world<-camera = Az_C(az').T_rocker.El(el').X`, checked against the
+    """`T_world<-camera = Az_C(az').D(el).T_rocker.El(el').X`, checked against the
     server's own `geom.rig.build_rig_graph` and its angle corrections — the
     point of using its parametrisation is that it can take the result as is."""
     pytest.importorskip("orbiter_server")
     from geom.pose import GeomParams, _calibrated_angles
-    from geom.rig import FRAME_CAMERA, MountTransform, build_rig_graph
+    from geom.rig import FRAME_CAMERA, ArmCorrection, MountTransform, build_rig_graph
 
-    truth = rig_truth()
+    table = {"el_deg": [20.0, 50.0], "rot_deg": [[0.5, -0.2, 0.3], [-0.7, 0.1, 0.4]],
+             "shift_mm": [[0.3, -1.1, 0.2], [0.0, 0.8, -0.5]]}
+    truth = rig_truth(arm=lambda el: [np.interp(el, table["el_deg"], column) for column in np.hstack(
+        [np.radians(table["rot_deg"]), table["shift_mm"]]).T])
     model = mm.RigModel(
         calib_extrinsic={"rvec": list(truth["X_r"]), "t": list(truth["X_t"])},
         calib_map_world={"rvec": [0.0, 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
         turntable_axis=(truth["cx"], 0.0),
         rocker_correction={"rvec": [truth["rx"], 0.0, 0.0], "t": [0.0, 0.0, 0.0]},
-        az_encoder_correction=list(truth["harm"]), el_encoder_scale=truth["k"])
+        az_encoder_correction=list(truth["harm"]), el_encoder_scale=truth["k"],
+        arm_correction=table)
     mount = MountTransform.from_dict(model.calib_extrinsic)
     rocker = MountTransform.from_dict(model.rocker_correction)
+    beside = ArmCorrection.from_dict(model.arm_correction)
     geom = GeomParams(extrinsic=mount, arm_radius=0.0, camera_offset=0.0,
                       turntable_axis=model.turntable_axis, rocker=rocker,
-                      az_harm=tuple(truth["harm"]), el_scale=truth["k"])
+                      az_harm=tuple(truth["harm"]), el_scale=truth["k"],
+                      arm_correction=beside)
     for az, el in ((0.0, 0.0), (37.0, 22.0), (190.0, 61.0), (-80.0, 45.0), (359.0, 5.0)):
         az_c, el_c = _calibrated_angles(az, el, geom)
         theirs = build_rig_graph(az_c, el_c, mount, model.turntable_axis,
-                                 rocker=rocker).matrix(FRAME_CAMERA)
+                                 rocker=rocker, correction=beside.at(el)).matrix(FRAME_CAMERA)
         assert np.allclose(model.world_from_camera(az, el), theirs, atol=1e-9)
+        # (What the synthetic rig photographs is the same machine.)
+        assert np.allclose(rig_camera_at(truth, az, el)[1], model.camera_from_map(az, el)[1])
         # And the house pose is its inverse when the map IS the world.
         R, t = model.camera_from_map(az, el)
         assert np.allclose(R, theirs[:3, :3].T, atol=1e-9)
@@ -2358,10 +2367,42 @@ def test_the_rig_model_is_the_servers_frame_graph():
     assert np.allclose(R1, R0 @ Rz) and np.allclose(t1, R0 @ tz + t0)
     assert np.allclose(placed.world_from_camera(40.0, 30.0), model.world_from_camera(40.0, 30.0),
                        atol=1e-9)                    # the camera's place in the world is the same
-    back = mm.RigModel.from_json(json.loads(json.dumps(placed.to_json())))
-    assert back == placed and back.to_json()["schema"] == "orbiter.rigmodel"
-    with pytest.raises(ValueError, match="not a rig model"):
-        mm.RigModel.from_json({"schema": "orbiter.markermap"})
+    # As JSON. A model with a table goes under a schema of its own: the code
+    # from before the table reads "orbiter.rigmodel" and would drop it unsaid.
+    hinge = dataclasses.replace(placed, arm_correction=None)
+    for rig, schema in ((placed, "orbiter.rigmodel.v2"), (hinge, "orbiter.rigmodel")):
+        saved = json.loads(json.dumps(rig.to_json()))
+        assert saved["schema"] == schema and mm.RigModel.from_json(saved) == rig
+    for schema in ("orbiter.markermap", "orbiter.rigmodel.v3"):
+        with pytest.raises(ValueError, match="not a rig model this code reads"):
+            mm.RigModel.from_json({**placed.to_json(), "schema": schema})
+
+
+@pytest.mark.parametrize("change", [
+    {"el_deg": [50.0, 20.0]}, {"el_deg": [20.0, 20.0]}, {"el_deg": [20.0, math.nan]},
+    {"shift_mm": [[0.3, -1.1, 0.2]]}, {"rot_deg": [0.5, -0.7]}, {"rot_deg": None},
+    {"el_deg": [], "rot_deg": [], "shift_mm": []}])
+def test_a_table_of_corrections_that_cannot_be_used_is_refused(change, tmp_path, capsys):
+    """By the solver's model, by a file of it and by the server's frame graph
+    alike. Left out, it would give poses that are wrong and look right."""
+    pytest.importorskip("orbiter_server")
+    from geom.rig import ArmCorrection
+
+    table = {"el_deg": [20.0, 50.0], "rot_deg": [[0.5, -0.2, 0.3], [-0.7, 0.1, 0.4]],
+             "shift_mm": [[0.3, -1.1, 0.2], [0.0, 0.8, -0.5]]}
+    mount = {"rvec": [0.0, 0.0, 0.0], "t": [0.0, 0.0, 0.0]}
+    sound = mm.RigModel(calib_extrinsic=mount, calib_map_world=mount, arm_correction=table)
+    with pytest.raises(ValueError, match="the arm's correction"):
+        dataclasses.replace(sound, arm_correction={**table, **change})
+    with pytest.raises(ValueError, match="the arm's correction"):
+        ArmCorrection.from_dict({**table, **change})
+    saved = {**sound.to_json(), "arm_correction": {**table, **change}}
+    (tmp_path / "rig.json").write_text(json.dumps(saved))
+    code, _ = run_cli("predict", tmp_path / "rig.json", "--az", 10, "--el", 30)
+    assert code == 2 and "the arm's correction" in capsys.readouterr().err
+    # No table at all, however it is written, is an arm that is one hinge.
+    assert dataclasses.replace(sound, arm_correction={}).arm_correction is None
+    assert ArmCorrection.from_dict({}) is None
 
 
 def test_the_rig_is_recovered_and_predicts_views_it_never_saw():
@@ -2375,7 +2416,9 @@ def test_the_rig_is_recovered_and_predicts_views_it_never_saw():
     frames, angles = rig_photos(truth, world, np.arange(0, 360, 40), (30, 47, 63), 0.3, cfg)
     cal = mm.calibrate_rig(frames, angles, INTR, cfg)
     m = cal.model
-    assert cal.frames == 27 and cal.terms == ("axis", "rocker", "el_scale", "az_harmonics")
+    assert cal.frames == 27
+    assert cal.terms == ("axis", "rocker", "el_scale", "az_harmonics")
+    assert m.arm_correction is None               # this arm is one hinge, and comes out so
     assert m.turntable_axis == pytest.approx((3.0, 0.0), abs=0.1)
     assert math.degrees(m.rocker_correction["rvec"][0]) == pytest.approx(0.5, abs=0.02)
     assert m.rocker_correction["t"] == [0.0, 0.0, 0.0]
@@ -2402,7 +2445,11 @@ def test_the_rig_is_recovered_and_predicts_views_it_never_saw():
     ladder = cal.ladder
     assert [r["terms"] for r in ladder] == [[], ["axis"], ["axis", "rocker"],
                                            ["axis", "rocker", "el_scale"],
-                                           ["axis", "rocker", "el_scale", "az_harmonics"]]
+                                           ["axis", "rocker", "el_scale", "az_harmonics"],
+                                           ["axis", "rocker", "el_scale", "arm_correction"],
+                                           ["axis", "rocker", "el_scale", "az_harmonics",
+                                            "arm_correction"]]
+    ladder = ladder[:5]                                   # the machine's own rungs
     assert all(b["reproj_px"] <= a["reproj_px"] * 1.02 for a, b in zip(ladder, ladder[1:]))
     assert ladder[0]["pos_rms_mm"] > 1.0
     assert ladder[-1]["pos_rms_mm"] < 0.1 * ladder[0]["pos_rms_mm"]
@@ -2439,7 +2486,7 @@ def test_the_rig_with_the_camera_given_and_with_the_camera_solved():
     assert given.terms == ("axis", "rocker", "el_scale")
     assert given.model.az_encoder_correction is None and given.camera_fit is not None
     assert given.camera_fit.estimated == ()               # only the marker side was fitted
-    assert [r["terms"] for r in given.ladder][-1][-1] == "az_harmonics"     # tried, though
+    assert given.ladder[4]["terms"][-1] == "az_harmonics"                   # tried, though
     assert given.model.el_encoder_scale == pytest.approx(1.012, abs=5e-4)
     assert given.holdout["overall"]["pos_rms_mm"] < 0.3
 
@@ -2447,7 +2494,7 @@ def test_the_rig_with_the_camera_given_and_with_the_camera_solved():
     # The same photographs as an operator with the wrong camera would hold them.
     seen = mm.reproject_frames(frames, INTR, wrong, cfg)
     fixed = mm.calibrate_rig(seen, angles, wrong, cfg, az_harmonics=False)
-    assert [r["terms"] for r in fixed.ladder][-1] == ["axis", "rocker", "el_scale"]
+    assert not any("az_harmonics" in r["terms"] for r in fixed.ladder)
     solved = mm.calibrate_rig(seen, angles, wrong, cfg, az_harmonics=False,
                               estimate=("f", "c", "k"))
     assert fixed.model.camera_fx == wrong.fx
@@ -2496,6 +2543,204 @@ def test_the_rig_with_the_camera_given_and_with_the_camera_solved():
     assert solved.rms_model_px < 0.9 * fixed.rms_model_px
     assert solved.holdout["overall"]["reproj_px"] < fixed.holdout["overall"]["reproj_px"]
     assert solved.model.el_encoder_scale == pytest.approx(1.012, abs=1e-3)
+
+
+def bent_arm(el):
+    """An arm that is not one hinge: it leans and sags by a few tenths of a
+    degree and a millimetre, differently at every elevation."""
+    s, c = math.sin(math.radians(2.0 * el)), math.cos(math.radians(el))
+    return np.array([math.radians(0.35 * c), math.radians(0.1 * s), math.radians(-0.25 * s),
+                     0.3 * s, 1.2 * c, -0.6 * s])
+
+
+def pose_errors(model, cal, world, truth, els):
+    """rms error of the tiles in front of the camera, mm, over a turn at the
+    elevations `els`, against where the true machine has them. At the tiles,
+    because a phone that turned in its holder has not moved at the camera."""
+    Rg, tg = world[cal.map.reference]
+    centres = np.array([(t - tg) @ Rg for _, t in world.values()])      # on the map
+    out = []
+    for az in (20.0, 140.0, 260.0):
+        for el in els:
+            Rt, tt = rig_camera_at(truth, az, el)
+            Rp, tp = model.camera_from_map(az, el)
+            out.append(np.linalg.norm(centres @ Rp.T + tp
+                                      - (centres @ (Rt @ Rg).T + Rt @ tg + tt), axis=1))
+    return float(np.sqrt(np.mean(np.square(out))))
+
+
+def test_an_arm_that_is_not_one_hinge_is_corrected_by_elevation():
+    """The table of corrections: an entry at every ring, straight lines between
+    them, the end ones held beyond - and the gate's figures are the machine's
+    without it."""
+    truth = rig_truth(harmonics=False, arm=bent_arm)
+    world = rig_world(np.random.default_rng(90))
+    cfg = mm.MapConfig(groups=(PLATFORM,))
+    rings = (25, 33, 41, 49, 57, 65)
+    frames, angles = rig_photos(truth, world, np.arange(0, 360, 60), rings, 0.3, cfg)
+    cal = mm.calibrate_rig(frames, angles, INTR, cfg, az_harmonics=False)
+    hinge = mm.calibrate_rig(frames, angles, INTR, cfg, az_harmonics=False,
+                             terms=("axis", "rocker", "el_scale"))
+    assert cal.accepted and cal.terms == ("axis", "rocker", "el_scale", "arm_correction")
+    assert hinge.terms == cal.terms[:-1] and hinge.model.arm_correction is None
+    table = cal.model.arm_correction
+    assert table["el_deg"] == pytest.approx(rings, abs=1e-9)
+    assert np.shape(table["rot_deg"]) == np.shape(table["shift_mm"]) == (6, 3)
+    between = (29.0, 37.0, 45.0, 53.0, 61.0)
+    with_it, without = (pose_errors(c.model, c, world, truth, between) for c in (cal, hinge))
+    assert with_it < 0.15 and with_it < 0.5 * without, (with_it, without)
+    # The machine under the table is the machine there is without it, and that
+    # is what the gate judges.
+    assert cal.model.turntable_axis == hinge.model.turntable_axis
+    assert cal.model.rocker_correction == hinge.model.rocker_correction
+    assert cal.acceptance == hinge.acceptance
+    assert cal.rms_model_px < hinge.rms_model_px == pytest.approx(
+        cal.acceptance["measured"]["model_px"], abs=1e-3)
+    # What the arm does at an elevation, as the two models differ there.
+    bare = mm.RigModel(**{**cal.model.__dict__, "arm_correction": None})
+
+    def turn_of(el):
+        return cal.model.world_from_camera(0.0, el) @ np.linalg.inv(bare.world_from_camera(0.0, el))
+
+    for el, at in ((0.0, 25.0), (80.0, 65.0)):            # held beyond the ends
+        assert np.allclose(turn_of(el), turn_of(at), atol=1e-9)
+    assert not np.allclose(turn_of(25.0), turn_of(65.0), atol=1e-2)
+    # With nothing held out nobody tested the table, and it is not carried.
+    blind = mm.calibrate_rig(frames, angles, INTR, cfg, az_harmonics=False, holdout_every=0)
+    assert blind.terms == hinge.terms and blind.model.arm_correction is None
+    assert not blind.accepted
+
+
+def slipped_sweep(slip_deg, after, play_deg=0.0, arm=bent_arm, gate=mm.RigGate()):
+    """The server's `full` sweep - six rings, then one repeat on each - with
+    the camera turned `slip_deg` in its holder after the first `after` rings,
+    and up to `play_deg` off in each repeat. Returns the solve, the tiles where
+    they are, and the rig as it stands after the slip."""
+    truth, rng = rig_truth(arm=arm), np.random.default_rng(3)
+
+    def turned(rig, rvec_deg):
+        return {**rig, "X_r": mm._log(mm._exp(np.asarray(rig["X_r"]))
+                                      @ mm._exp(np.radians(rvec_deg)))}
+
+    now = turned(truth, [0.0, slip_deg, 0.0])
+    world = rig_world(np.random.default_rng(90), n=7)
+    cfg = mm.MapConfig(groups=(PLATFORM,))
+    azs, els = np.arange(0, 360, 60), (25, 33, 41, 49, 57, 65)
+    parts = [(truth if k < after else now, azs, (el,)) for k, el in enumerate(els)]
+    parts += [(turned(now, rng.uniform(-play_deg, play_deg, 3)), azs[1:2], (el,)) for el in els]
+    frames, angles = [], {}
+    for seed, (rig, part, rings) in enumerate(parts):
+        more, theirs = rig_photos(rig, world, part, rings, 0.3, cfg, seed=seed)
+        for f in more:
+            name = f"{len(frames):03d}"
+            angles[name] = theirs[f.name]
+            frames.append(dataclasses.replace(f, name=name))
+    return mm.calibrate_rig(frames, angles, INTR, cfg, gate=gate), world, now
+
+
+@pytest.mark.parametrize("slip_deg, arm", [(0.2, None), (2.0, None), (2.0, bent_arm)])
+def test_a_ring_from_before_a_slip_is_not_taken_for_the_arms_shape(slip_deg, arm):
+    """The camera slips in its holder after the first ring; the other five and
+    all the repeats show it where it is now. Six photographs against one say
+    otherwise at that ring, and an entry of the table of its own would hold the
+    camera where it no longer is. (Found in review: 1.8 mm at 2 degrees, with
+    the held-out photographs predicted to a pixel. The half degree the AZ
+    encoder is off hid that one hinge explains the repeat far better.) The
+    smaller slip is under what counts as a ring that moved."""
+    cal, world, now = slipped_sweep(slip_deg, after=1, arm=arm)
+    at_25 = cal.repeatability["rings"]["25"]
+    assert (at_25["object_rms_mm"] > mm.RigGate().repeat_mm) == (slip_deg > 1.0)
+    assert at_25["moved"] and cal.repeatability["kept"] == {"25": "repeat"}
+    assert cal.rings["25"]["used"] == 1 and len(cal.excluded) == 6
+    assert any("25 degrees does not repeat" in w for w in cal.warnings)
+    assert cal.accepted and pose_errors(cal.model, cal, world, now, (25.0, 29.0, 45.0)) < 0.15
+
+
+def test_the_correction_has_the_arm_where_it_was_last_seen():
+    """The camera slips after five of the six rings. What came after leaves the
+    hinge no second full ring, so the machine is fitted as the sweep was; but
+    the table's entry at a ring is that ring's own, and the repeats have them
+    all in the new place. (Found in review: the whole slip at every one of the
+    five, with the calibration accepted.)"""
+    cal, world, now = slipped_sweep(0.5, after=5)
+    assert cal.repeatability["kept"] == dict.fromkeys(("25", "33", "41", "49", "57"), "first")
+    assert cal.accepted and cal.terms[-1] == "arm_correction"
+    assert [r["used"] for r in cal.rings.values()] == [1, 1, 1, 1, 1, 7]
+    assert pose_errors(cal.model, cal, world, now, (25.0, 41.0, 53.0, 65.0)) < 0.2
+    bare = dataclasses.replace(cal.model, arm_correction=None)
+    assert pose_errors(bare, cal, world, now, (25.0, 41.0, 53.0, 65.0)) > 1.0
+    assert any("25 degrees does not repeat" in w and "correction there is fitted on them" in w
+               for w in cal.warnings)
+    # One photograph to an entry, and nothing held out against it: said.
+    assert any("correction at 25 degrees rests on 1 photograph(s)" in w for w in cal.warnings)
+
+
+def test_a_slip_at_the_limit_is_put_right_at_all_its_rings():
+    """The camera slips after two rings, by what the limit for a repeat is: one
+    ring lands just over it and the other just under. The factor of two is out
+    of reach here (play can do that), so only the limit tells that there was a
+    slip - and it was in both. (Found in review: the ring under the limit kept
+    its old entry, 0.96 mm, and no warning named it.)"""
+    cal, _, _ = slipped_sweep(0.27, after=2, play_deg=0.02)
+    over, under = (cal.repeatability["rings"][k]["object_rms_mm"] for k in ("25", "33"))
+    assert over > under > 1.5
+    between = mm.RigGate(repeat_mm=(over + under) / 2.0, seating_gain=0.1)
+    cal, world, now = slipped_sweep(0.27, after=2, play_deg=0.02, gate=between)
+    assert cal.repeatability["kept"] == {"25": "first", "33": "first"}
+    assert [r["used"] for r in cal.rings.values()] == [1, 1, 7, 7, 7, 7]
+    for ring in ("25", "33"):
+        assert any(f"{ring} degrees does not repeat" in w for w in cal.warnings)
+        assert pose_errors(cal.model, cal, world, now, (float(ring),)) < 0.3
+
+
+def test_a_slip_does_not_cost_the_other_rings_their_photographs():
+    """The camera slips after the first ring, and every repeat has some play of
+    its own. One photograph is easier for a hinge to fit than six, so a search
+    over the rings one by one put sound ones on their single repeat too, play
+    and all. (Found in review: 0.7 mm here at two rings that had not moved.)"""
+    cal, world, now = slipped_sweep(2.0, after=1, play_deg=0.12)
+    rings = cal.repeatability["rings"]
+    assert sum(r["object_rms_mm"] > 0.25 * mm.RigGate().repeat_mm for r in rings.values()) >= 4
+    assert cal.repeatability["kept"] == {"25": "repeat"}
+    assert [r["used"] for r in cal.rings.values()] == [1, 7, 7, 7, 7, 7]
+    assert sum("does not repeat" in w for w in cal.warnings) == 1
+    assert cal.accepted and pose_errors(cal.model, cal, world, now, (33.0, 41.0, 65.0)) < 0.5
+
+
+def test_a_photographs_own_pose_does_not_stall_on_the_way_from_the_given_camera():
+    """A focal length given 5 % short leaves every photograph's starting pose
+    pixels away from the one under the focal length found. Some stayed there:
+    with a pose each, the photographs fitted four times worse than with one
+    mount for a whole ring, which cannot be - and the repeats, the machine and
+    the held-out photographs are all measured against those poses."""
+    world = rig_world(np.random.default_rng(90))
+    cfg = mm.MapConfig(groups=(PLATFORM,))
+    frames, angles = rig_photos(rig_truth(harmonics=False), world, np.arange(0, 360, 60),
+                                (25, 45, 65), 0.3, cfg, seed=1)
+    short = mm.Intrinsics(0.95 * INTR.fx, 0.95 * INTR.fy, INTR.cx, INTR.cy)
+    cal = mm.calibrate_rig(frames, angles, short, cfg, az_harmonics=False, estimate=("f",))
+    assert cal.rms_free_px < cal.rms_rings_px < 0.5
+
+
+def test_a_correction_does_not_make_a_slipped_camera_a_machine():
+    """The camera turned 4 degrees in its holder half way through the rings. A
+    table with an entry at every ring fits that as well as it fits a bending
+    arm; the gate sees the machine without it, and refuses."""
+    truth = rig_truth(harmonics=False)
+    slipped = {**truth, "X_r": mm._log(mm._exp(np.asarray(truth["X_r"]))
+                                       @ mm._exp(np.radians([0.0, 4.0, 0.0])))}
+    world = rig_world(np.random.default_rng(90))
+    cfg = mm.MapConfig(groups=(PLATFORM,))
+    azs = np.arange(0, 360, 60)
+    frames, angles = rig_photos(truth, world, azs, (25, 33, 41), 0.3, cfg)
+    late, theirs = rig_photos(slipped, world, azs, (49, 57, 65), 0.3, cfg, seed=1)
+    for f in late:
+        new = f"late{f.name}"
+        angles[new] = theirs[f.name]
+        frames.append(dataclasses.replace(f, name=new))
+    cal = mm.calibrate_rig(frames, angles, INTR, cfg, az_harmonics=False)
+    assert "arm_correction" in cal.terms and cal.rms_model_px < 2.0      # it does fit
+    assert not cal.accepted, cal.acceptance["measured"]
 
 
 def test_photographs_that_cannot_determine_the_rig_are_refused_with_the_reason():
@@ -2811,7 +3056,9 @@ def test_a_rig_nobody_tested_is_not_accepted():
 #   * one hinge through all three rings as first photographed fits to 75 px
 #     and predicts held-out photographs 20 mm and 4 degrees wrong — refused;
 #   * with the 25-degree ring taken from its two repeats, one hinge fits to
-#     14 px and predicts held-out photographs to 2.3 mm and 0.54 degrees.
+#     14 px and predicts held-out photographs to 1.5 mm and 0.40 degrees;
+#   * with the arm corrected by elevation on top of that, 1.7 px, and 0.7 mm
+#     and 0.16 degrees.
 
 REAL_RUN = Path(mm.__file__).parent / "testdata" / "rig_20261115_detections.json"
 
@@ -2898,33 +3145,46 @@ def test_the_first_real_run_gives_a_machine_the_gate_accepts(first_real_run):
     cal = first_real_run
     m = cal.model
     assert cal.accepted and cal.acceptance["reasons"] == []
-    assert cal.frames == 27 and cal.terms == ("axis", "rocker", "el_scale")
-    # The machine: the table axis in the arm's plane, the elevation axis 1.35
+    assert cal.frames == 27
+    assert cal.terms == ("axis", "rocker", "el_scale", "az_harmonics", "arm_correction")
+    # The machine: the table axis in the arm's plane, the elevation axis 1.1
     # degrees out of level, the EL encoder 1.5 % long, the camera 402 mm out.
-    assert m.turntable_axis[0] == pytest.approx(-0.2, abs=2.0)
-    assert math.degrees(m.rocker_correction["rvec"][0]) == pytest.approx(-1.35, abs=0.6)
-    assert m.el_encoder_scale == pytest.approx(1.0153, abs=0.006)
-    assert np.allclose(m.calib_extrinsic["t"], [402.5, 14.0, 16.3], atol=4.0)
-    # Formal: +-0.06 degrees and +-0.0021. They know the corner noise only.
+    assert m.turntable_axis[0] == pytest.approx(-0.4, abs=2.0)
+    assert math.degrees(m.rocker_correction["rvec"][0]) == pytest.approx(-1.06, abs=0.6)
+    assert m.el_encoder_scale == pytest.approx(1.0146, abs=0.006)
+    assert np.allclose(m.calib_extrinsic["t"], [402.5, 15.3, 16.7], atol=4.0)
+    # Formal: +-0.05 degrees and +-0.0018. They know the corner noise only.
     assert cal.sigma["rocker_tilt_deg"] < 0.15 and cal.sigma["el_encoder_scale"] < 0.005
-    # 14.4 px under the model against 1.5 px with a mount per ring: the arm is
-    # not one hinge. Held out: 2.3 mm and 0.54 degrees, ring by ring alike.
-    assert cal.rms_model_px == pytest.approx(14.4, abs=2.5)
+    # The machine alone, one hinge: 14.0 px against 1.5 px with a mount per
+    # ring, and held out 1.5 mm and 0.40 degrees.
+    got, limits = cal.acceptance["measured"], cal.acceptance["limits"]
+    assert got["model_px"] == pytest.approx(14.0, abs=2.5)
+    assert got["holdout_px"] == pytest.approx(14.2, abs=3.0)
+    assert got["holdout_pos_mm"] == pytest.approx(1.5, abs=1.0)
+    assert got["holdout_rot_deg"] == pytest.approx(0.40, abs=0.25)
+    # With the arm corrected at every ring: 1.9 px, 0.69 mm, 0.16 degrees. The
+    # 25-degree ring has its two repeats only, and an entry all the same: under
+    # the one at 45 they were 15 px off, which the bare machine has at 3. The
+    # ring at 45 had moved too, by 3.7 mm: the machine is fitted on its first
+    # visits, the entry on the repeat, which shows the arm as it was last.
+    assert m.arm_correction["el_deg"] == pytest.approx([24.9, 44.9, 65.0], abs=0.1)
     o = cal.holdout["overall"]
     assert o["n"] == 6 and set(cal.holdout["rings"]) == {"45", "65"}
-    assert o["pos_rms_mm"] == pytest.approx(2.3, abs=1.0)
-    assert o["rot_rms_deg"] == pytest.approx(0.54, abs=0.25)
-    assert o["reproj_px"] == pytest.approx(14.8, abs=3.0)
-    for ring in cal.holdout["rings"].values():
-        assert ring["pos_rms_mm"] < 3.5 and ring["rot_rms_deg"] < 0.8
+    assert o["reproj_px"] < 3.5 and o["pos_rms_mm"] < 1.2 and o["rot_rms_deg"] < 0.3
+    assert all(cal.rings[k]["model_px"] < 2.5 for k in ("25", "45", "65"))
+    assert cal.rings["45"]["used"] == 1 and 10.0 < cal.rings["45"]["excluded_px"] < 30.0
     # The gate's own account: well inside every limit.
-    got, limits = cal.acceptance["measured"], cal.acceptance["limits"]
     assert got["model_deg"] < 0.4 < limits["predict_deg"] == 0.6
     assert got["holdout_rot_deg"] < limits["holdout_rot_deg"] == 1.5
     assert got["holdout_pos_mm"] < 0.5 * limits["holdout_pos_mm"]
     assert limits["holdout_pos_mm"] == pytest.approx(0.025 * got["camera_distance_mm"], abs=0.01)
-    # Harmonics were tried and did not earn their place (4 % better, not 5).
-    assert cal.ladder[-1]["terms"][-1] == "az_harmonics" and m.az_encoder_correction is None
+    # The AZ encoder's first harmonic, half a degree. On the bare machine it is
+    # worth 4 % of the held-out error, with the arm corrected more than half.
+    assert math.hypot(*m.az_encoder_correction[:2]) == pytest.approx(0.48, abs=0.1)
+    px = {tuple(r["terms"]): r["reproj_px"] for r in cal.ladder}
+    hinge = ("axis", "rocker", "el_scale")
+    assert px[(*hinge, "az_harmonics")] > 0.95 * px[hinge]
+    assert px[(*hinge, "az_harmonics", "arm_correction")] < 0.5 * px[(*hinge, "arm_correction")]
 
 
 def test_the_first_real_run_as_first_solved_is_refused():
@@ -2937,10 +3197,12 @@ def test_the_first_real_run_as_first_solved_is_refused():
     assert not cal.accepted
     reasons = " ".join(cal.acceptance["reasons"])
     assert "does not describe how this rig moves" in reasons and "held out" in reasons
-    assert cal.rms_model_px > 50.0
-    o = cal.holdout["overall"]
-    assert o["pos_rms_mm"] > 10.0 and o["rot_rms_deg"] > 2.5 and o["reproj_px"] > 50.0
+    got = cal.acceptance["measured"]
+    assert got["model_px"] > 50.0 and got["holdout_px"] > 50.0
+    assert got["holdout_pos_mm"] > 10.0 and got["holdout_rot_deg"] > 2.5
+    # A table of corrections fits the slip well, which is why the gate does not
+    # look at it.
+    assert "arm_correction" in cal.terms and cal.rms_model_px < 5.0
     # The camera is none the worse for it: it comes from the rings, not the hinge.
     assert cal.model.camera_fx == pytest.approx(2773.0, rel=0.005)
     assert cal.camera_fit.at_bound == () and cal.rms_rings_px < 1.8
-    assert cal.rings["25"]["model_px"] > 100.0 and cal.rings["45"]["model_px"] < 20.0
