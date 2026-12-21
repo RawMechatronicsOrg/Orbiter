@@ -278,6 +278,10 @@ def load_session(session_dir: str | Path) -> tuple[SessionInfo, list[PhotoMeta]]
     (`importers/easyscanner.py`).
     """
     path = Path(session_dir)
+    if not (path / "session.json").is_file():
+        raise ValueError(
+            f"{path}: no session.json — not a scan session, or one with no photographs "
+            "(a session writes it with its first photograph)")
     raw = json.loads((path / "session.json").read_text(encoding="utf-8"))
     schema = raw.get("schema")
     if schema != SCHEMA:

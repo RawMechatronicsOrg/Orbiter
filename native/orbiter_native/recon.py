@@ -1554,8 +1554,8 @@ def _clean_images(run: Run) -> None:
             f"clean_images: {no_sidecar} laser photographs had no "
             "stripe/*.npz beside them, so their masks were built from the "
             "pixels alone — the detected stripe and the frame's own kept "
-            "points could not be used. The session was written by an older "
-            "app, or the sidecars were deleted.")
+            "points could not be used. The session has no sidecars (not "
+            "every app writes them, and they can be deleted).")
 
 
 def _sidecar(run: Run, photo: PhotoMeta) -> tuple[StripePixels | None, np.ndarray]:

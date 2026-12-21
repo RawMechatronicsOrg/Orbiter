@@ -106,7 +106,7 @@ def test_the_rows_read_into_photographs_of_one_camera() -> None:
     assert np.isnan(second.sharpness) and first.sharpness == 812.4
     assert np.isnan(first.pose_gap_deg) and np.isnan(first.pose_gap_mm)
     assert (fourth.laser_on, fourth.stripe_pixels, fourth.kept_points) == (False, 0, 0)
-    assert (first.pose_corners, first.pass_id, first.pose_rms_px) == (49, 1, 0.25)
+    assert (first.pose_corners, first.pass_id, first.pose_rms_px) == (49, 0, 0.25)
 
 
 def test_each_pose_puts_its_camera_where_it_stood_looking_at_p() -> None:

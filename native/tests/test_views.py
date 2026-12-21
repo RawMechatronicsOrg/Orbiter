@@ -659,3 +659,12 @@ def test_load_session_reads_a_null_measurement_as_nan(tmp_path) -> None:
                                      first.pose_gap_mm, first.pose_smooth_mm,
                                      first.sharpness))
     assert len(photos) == 6
+
+
+def test_a_folder_without_session_json_is_refused_by_name(tmp_path) -> None:
+    import pytest
+
+    from orbiter_native import views
+
+    with pytest.raises(ValueError, match="no session.json"):
+        views.load_session(tmp_path)
