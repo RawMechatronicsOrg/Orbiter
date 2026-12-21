@@ -1,0 +1,55 @@
+{
+  "schema": "easyscanner.scan.v1",
+  "session_id": "20261221-130500",
+  "started_utc": "2026-12-21T12:05:00Z",
+  "board": {
+    "squares_x": 8,
+    "squares_y": 8,
+    "square_mm": 36.0,
+    "marker_mm": 26.64,
+    "dictionary": "DICT_5X5_100"
+  },
+  "frame": "board — origin at the board centre, +z out of the printed face, y up; millimetres",
+  "volume": {
+    "height_mm": 288.0,
+    "radius_mm": 164.0,
+    "floor_mm": 5.0
+  },
+  "eyes": {
+    "left": {
+      "camera_id": "0",
+      "wh": [
+        64,
+        48
+      ],
+      "intrinsics": {
+        "fx": 60.0,
+        "fy": 60.0,
+        "cx": 31.5,
+        "cy": 23.5,
+        "dist": [
+          0.012,
+          -0.034,
+          0.0002,
+          -0.0001,
+          0.005
+        ],
+        "rms_px": 0.31
+      },
+      "note": "raw sensor frame; quarter_turns_cw/flip are display-only and NOT applied here"
+    }
+  },
+  "extrinsics": null,
+  "params": {
+    "source": "easyscanner",
+    "capture": {
+      "min_interval_s": 0.5,
+      "novelty_mm": 20.0
+    },
+    "gate": {
+      "min_corners": 12,
+      "max_rms_px": 1.5
+    },
+    "max_interpolation_ms": 140.0
+  }
+}

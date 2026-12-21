@@ -70,6 +70,8 @@ server/orbiter_server/data/
 # Clouds written by the scan panel — regenerable, never commit.
 scan.ply
 native/scan.ply
+# ...but a test fixture's scan.ply is the format under test.
+!native/tests/fixtures/**/scan.ply
 
 # ── Agent/session state ──────────────────────────────────────────────────
 .omc/

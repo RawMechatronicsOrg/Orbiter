@@ -271,13 +271,23 @@ def load_session(session_dir: str | Path) -> tuple[SessionInfo, list[PhotoMeta]]
     A session with no `photos.jsonl` yields an empty list rather than an
     error: nothing was photographed, which is a fact about that session and
     not a corrupt one.
+
+    The reader is chosen by `session.json`'s `schema`: this package's own
+    (`photos.SCHEMA`, what the workbench writes), or a format another program
+    writes, read through its importer — EasyScanner's `easyscanner.scan.v1`
+    (`importers/easyscanner.py`).
     """
     path = Path(session_dir)
     raw = json.loads((path / "session.json").read_text(encoding="utf-8"))
     schema = raw.get("schema")
     if schema != SCHEMA:
+        from .importers import easyscanner
+
+        if schema == easyscanner.SCHEMA:
+            return easyscanner.load(path, raw)
         raise ValueError(
-            f"{path / 'session.json'}: schema is {schema!r}, not {SCHEMA!r}")
+            f"{path / 'session.json'}: schema is {schema!r}, not {SCHEMA!r} "
+            f"or {easyscanner.SCHEMA!r}")
     info = SessionInfo(
         session_id=str(raw.get("session_id", "")),
         path=path,
