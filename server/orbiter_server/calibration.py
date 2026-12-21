@@ -363,8 +363,12 @@ def _calibration_holds_at(raw: dict[str, Any], record: dict[str, Any] | None) ->
     ``record``. A hosted phone leaves `intrinsics` out of a shot record
     exactly when the still's focus is more than 0.1 dpt from the
     calibration's, so the capabilities' block is then not the still's. With
-    no focus known for the still (today's wire, no record) it is taken as it
-    always was."""
+    no focus known for the still (no record) it is taken as it always was,
+    and so is any block that is not the hosted wire's (CameraStreamer's
+    `{"K", "image_size"}` has no `calibrated`, `camera_id` or
+    `focus_diopters`): the check is the hosted wire's rule only."""
+    if not any(key in raw for key in ("calibrated", "camera_id", "focus_diopters")):
+        return True
     frame = (record or {}).get("frame")
     shot = frame.get("focus_diopters") if isinstance(frame, dict) else None
     if not isinstance(shot, (int, float)) or isinstance(shot, bool):
