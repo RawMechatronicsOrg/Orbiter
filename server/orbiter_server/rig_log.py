@@ -39,7 +39,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -237,9 +237,12 @@ def _int(value: Any) -> int | None:
 _RIG_FILE = re.compile(r"rig_[0-9]{4,6}\.jsonl")
 
 
-def _read_lines(path: Path) -> Iterable[dict[str, Any]]:
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
+def _read_lines(path: Path) -> Iterator[dict[str, Any]]:
+    """The JSON objects of a JSON-lines file, one at a time."""
+    with open(path, encoding="utf-8") as lines:
+        for line in lines:
+            if not line.strip():
+                continue
             try:
                 record = json.loads(line)
             except ValueError:
@@ -249,35 +252,45 @@ def _read_lines(path: Path) -> Iterable[dict[str, Any]]:
                 yield record
 
 
-def _epochs(server_log: Path | None) -> list[tuple[Any, list[dict[str, Any]]]]:
-    """The server's log as (boot, its s / ev / gap lines), in order."""
-    out: list[tuple[Any, list[dict[str, Any]]]] = []
-    if server_log is None or not server_log.is_file():
-        return out
-    for record in _read_lines(server_log):
-        if record.get("k") == "epoch":
-            out.append((record.get("boot"), []))
-        elif out and record.get("k") in ("s", "ev", "gap"):
-            out[-1][1].append(record)
-    return out
+class _Parts:
+    """`merge`'s output: `rig_NNNN.jsonl`, one per epoch, each written as a
+    dot-file and given its name when complete; an epoch with nothing in it
+    makes no file."""
 
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.written: list[str] = []
+        self._out: Any = None
+        self._boot: Any = None
 
-def _esp_time(records: list[dict[str, Any]]) -> list[float]:
-    """Each record's place on the ESP clock: an exchange's `t2_us`, a
-    sample's or an event's `t_us`, a gap's the next sample's."""
-    keys: list[float] = []
-    following = float("inf")
-    for record in reversed(records):
-        k = record.get("k")
-        if k == "x":
-            keys.append(float(record["t2_us"]))
-        elif k in ("s", "ev"):
-            keys.append(float(record["t_us"]))
-            if k == "s":
-                following = float(record["t_us"])
-        else:
-            keys.append(following)
-    return keys[::-1]
+    def begin(self, boot: Any) -> None:
+        self.end()
+        self._boot = boot
+
+    def write(self, record: dict[str, Any]) -> None:
+        if self._out is None:
+            self._name = f"rig_{len(self.written) + 1:04d}.jsonl"
+            self._out = open(self.folder / f".{self._name}.part", "w", encoding="utf-8")
+            if self.written:
+                self._out.write(_line({"k": "reboot", "boot": self._boot}))
+        self._out.write(_line(record))
+
+    def end(self) -> None:
+        out, self._out = self._out, None
+        if out is None:
+            return
+        with out:
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(self.folder / f".{self._name}.part", self.folder / self._name)
+        self.written.append(self._name)
+
+    def drop(self) -> None:
+        """After a failure: no half-written file is left."""
+        out, self._out = self._out, None
+        if out is not None:
+            out.close()
+            (self.folder / f".{self._name}.part").unlink(missing_ok=True)
 
 
 def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[str, Any]:
@@ -285,12 +298,14 @@ def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[
     node's clock exchanges (the `x` lines of ``clock_files``, in name order)
     and the server's samples (``server_log``, `RigLog`'s file): SWEEP.md's
     layout, which `sweep.py` reads unchanged. An exchange belongs to the boot
-    its `boot` names; within a boot the lines go in ESP-time order; every file
-    after the first starts with a `reboot` line. Exchanges of a boot the
-    server logged no sample of make a file of their own at the end (processing
-    drops an epoch without samples). Nothing is written when `rig_*.jsonl`
-    files are there already (a node that logs the rig itself). Returns what
-    was written."""
+    its `boot` names; within a boot the lines go in ESP-time order (an
+    exchange by its `t2_us`, after the samples of its time); every file after
+    the first starts with a `reboot` line. Exchanges of a boot the server
+    logged no sample of make a file of their own at the end (processing drops
+    an epoch without samples). The server's log is read as a stream, in its
+    own order (by time, already): only the exchanges are held in memory.
+    Nothing is written when `rig_*.jsonl` files are there already (a node
+    that logs the rig itself). Returns what was written."""
     if any(_RIG_FILE.fullmatch(p.name) for p in folder.iterdir()):
         return {"files": [], "error": "the folder has rig_NNNN.jsonl files already"}
     exchanges: dict[Any, list[dict[str, Any]]] = {}
@@ -300,30 +315,40 @@ def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[
             if record.get("k") == "x" and _int(record.get("t2_us")) is not None:
                 exchanges.setdefault(record.get("boot"), []).append(record)
                 count += 1
-    epochs = _epochs(folder / server_log if server_log else None)
-    parts: list[tuple[Any, list[dict[str, Any]]]] = []
-    for boot, records in epochs:
-        parts.append((boot, exchanges.pop(boot, []) + records))
-    parts.extend(exchanges.items())
-    written: list[str] = []
+    for xs in exchanges.values():
+        xs.sort(key=lambda x: x["t2_us"])
+    parts = _Parts(folder)
     samples = 0
-    for boot, records in parts:
-        if not records:
-            continue
-        keys = _esp_time(records)
-        ordered = [r for _, _, r in sorted(zip(keys, range(len(records)), records),
-                                           key=lambda t: (t[0], t[1]))]
-        name = f"rig_{len(written) + 1:04d}.jsonl"
-        tmp = folder / f".{name}.part"
-        with open(tmp, "w", encoding="utf-8") as out:
-            if written:
-                out.write(_line({"k": "reboot", "boot": boot}))
-            for record in ordered:
-                out.write(_line(record))
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp, folder / name)
-        written.append(name)
-        samples += sum(1 for r in records if r.get("k") == "s")
-    return {"files": written, "exchanges": count, "samples": samples,
-            "epochs": len(written), "error": None}
+    pending: list[dict[str, Any]] = []      # this epoch's exchanges not written yet
+    at = 0
+    try:
+        path = folder / server_log if server_log else None
+        for record in _read_lines(path) if path is not None and path.is_file() else ():
+            k = record.get("k")
+            if k == "epoch":
+                for x in pending[at:]:
+                    parts.write(x)
+                parts.begin(record.get("boot"))
+                pending, at = exchanges.pop(record.get("boot"), []), 0
+                continue
+            if k not in ("s", "ev", "gap"):
+                continue
+            t_us = record.get("t_us")
+            if k != "gap" and isinstance(t_us, (int, float)):
+                while at < len(pending) and pending[at]["t2_us"] < t_us:
+                    parts.write(pending[at])
+                    at += 1
+            parts.write(record)
+            samples += k == "s"
+        for x in pending[at:]:
+            parts.write(x)
+        for boot, xs in exchanges.items():
+            parts.begin(boot)
+            for x in xs:
+                parts.write(x)
+        parts.end()
+    except BaseException:
+        parts.drop()
+        raise
+    return {"files": parts.written, "exchanges": count, "samples": samples,
+            "epochs": len(parts.written), "error": None}

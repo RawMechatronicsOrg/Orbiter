@@ -252,8 +252,10 @@ def test_the_merge_writes_one_rig_file_per_boot_in_esp_time_order(tmp_path: Path
     assert sum(r["k"] == "x" for r in one) == 20 and sum(r["k"] == "s" for r in one) == 399
     assert two[0] == {"k": "reboot", "boot": 2222}
     assert all(r.get("boot") in (2222, None) for r in two)
-    # In ESP-time order, an exchange by its t2, a gap before the sample after it.
-    times = [r.get("t2_us", r.get("t_us")) for r in one if r["k"] != "gap"]
+    # Exchanges and samples in ESP-time order (an exchange by its t2); a gap
+    # before the sample after it; events where the server logged them (their
+    # order does not matter: processing takes them as a set).
+    times = [r.get("t2_us", r.get("t_us")) for r in one if r["k"] in ("x", "s")]
     assert times == sorted(times)
     gap = next(i for i, r in enumerate(one) if r["k"] == "gap")
     assert one[gap + 1]["k"] == "s" and one[gap + 1]["seq"] == 200
