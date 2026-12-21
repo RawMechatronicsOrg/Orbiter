@@ -603,8 +603,8 @@ After the last files are fetched:
   it came; `rig_server_0001.jsonl` stays beside it, for comparison;
 - **hosted**: the node's exchanges and the server's samples are joined into
   `rig_NNNN.jsonl`, one file per rig boot (an exchange belongs to the boot
-  it names), each in ESP-time order, every file after the first opened by a
-  `reboot` line. `sweep.py` reads it as it reads a node's own log. The
+  it names), its exchanges and samples in ESP-time order (an exchange by
+  its `t2_us`), every file after the first opened by a `reboot` line. `sweep.py` reads it as it reads a node's own log. The
   node's `clock_NNNN.jsonl` and the server's log stay beside it. Exchanges of
   a boot the server has no sample of get a file of their own at the end
   (processing drops an epoch without samples).
