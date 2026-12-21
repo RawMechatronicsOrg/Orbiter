@@ -353,6 +353,28 @@ async def _sweep(stops: list[Stop], run_dir: Path) -> tuple[dict[str, tuple[floa
 # ── the camera to start from ─────────────────────────────────────────────
 
 
+#: How far from its calibration's focus a still may be focused for the
+#: app's intrinsics to hold (HOSTED.md, "intrinsics").
+_INTRINSICS_FOCUS_TOL_DPT = 0.1
+
+
+def _calibration_holds_at(raw: dict[str, Any], record: dict[str, Any] | None) -> bool:
+    """Whether the capabilities' intrinsics ``raw`` hold for the still in
+    ``record``. A hosted phone leaves `intrinsics` out of a shot record
+    exactly when the still's focus is more than 0.1 dpt from the
+    calibration's, so the capabilities' block is then not the still's. With
+    no focus known for the still (today's wire, no record) it is taken as it
+    always was."""
+    frame = (record or {}).get("frame")
+    shot = frame.get("focus_diopters") if isinstance(frame, dict) else None
+    if not isinstance(shot, (int, float)) or isinstance(shot, bool):
+        return True
+    calib = raw.get("focus_diopters")
+    if not isinstance(calib, (int, float)) or isinstance(calib, bool):
+        return False
+    return abs(float(shot) - float(calib)) <= _INTRINSICS_FOCUS_TOL_DPT
+
+
 def _reported_intrinsics(record: dict[str, Any] | None, caps: dict[str, Any] | None,
                          size: tuple[int, int]) -> mm.Intrinsics | None:
     """Intrinsics a capture node reports for the camera it shoots with, in
@@ -370,6 +392,8 @@ def _reported_intrinsics(record: dict[str, Any] | None, caps: dict[str, Any] | N
     for source in ((record or {}).get("easyscanner"), record, caps):
         raw = source.get("intrinsics") if isinstance(source, dict) else None
         if not isinstance(raw, dict):
+            continue
+        if source is caps and not _calibration_holds_at(raw, record):
             continue
         try:
             if "K" in raw:

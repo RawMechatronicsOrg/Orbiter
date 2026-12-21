@@ -36,7 +36,7 @@ import storage
 from config import settings
 from models import Manifest
 from orbiter_model import model
-from session_store import _SWEEP_FILE as SWEEP_FILE
+from session_store import _NODE_FILE as SWEEP_FILE
 
 log = logging.getLogger("orbiter.scanlab")
 

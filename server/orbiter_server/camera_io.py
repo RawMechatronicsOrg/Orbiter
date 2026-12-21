@@ -45,10 +45,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
+import socket
 import time
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import httpx
 
@@ -419,9 +421,11 @@ def new_shot_id(prefix: str) -> str:
 # their sizes and SHA-256, and the `camera` block; a file stays on the node
 # until it is deleted, after the server has stored it.
 
-#: `open` rebuilds the camera session for the encoder and asks the rig for its
-#: pose log; `start` returns once the first frame is in (the node gives up
-#: after 3 s); `close` finishes the film and writes `run.json`.
+#: `open` rebuilds the camera session for the encoder and, on today's wire,
+#: asks the rig for its pose log (a hosted node makes its first clock
+#: exchange with the rig instead); `start` returns once the first frame is
+#: in (the node gives up after 3 s); `close` finishes the film and writes
+#: `run.json`.
 _RECORD_OPEN_TIMEOUT_S = 30.0
 _RECORD_TIMEOUT_S = 15.0
 #: A file download: the longest wait for the next piece of it.
@@ -531,8 +535,12 @@ class CameraStreamerNode:
             raise ShotError(f"shot {shot_id}: {exc!r}") from exc
         record = _body(resp)
         if resp.status_code == 409:
-            raise ShotError(f"shot {shot_id}: the phone camera is not locked — {_LOCK_HINT}",
-                            retryable=False)
+            # The phone's own words: 409 is also "filming", not only "no locked profile".
+            said = _error(resp)
+            if not said or "lock" in said.lower():
+                said = (f"the phone camera is not locked ({said}) — {_LOCK_HINT}" if said
+                        else f"the phone camera is not locked — {_LOCK_HINT}")
+            raise ShotError(f"shot {shot_id}: {said}", retryable=False)
         if resp.status_code not in (200, 201) or record.get("state") == "failed":
             raise ShotError(f"shot {shot_id}: HTTP {resp.status_code} "
                             f"{record.get('error') or _error(resp)}",
@@ -672,6 +680,52 @@ _HOSTED_VERSIONS = frozenset({1})
 #: The clock reference a hosted node is given for a recording: the rig's
 #: pose log with no samples, which answers `t2_us`, `t3_us` and `boot`.
 _CLOCK_PATH = "/poses?max=0"
+_MDNS_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+
+
+def phone_accepts_host(host: str) -> bool:
+    """The phone's rule for a host in a clock URL (EasyScanner's
+    `LocalAddress.isLocal`, HOSTED.md "The reference"): an IPv4 literal in
+    10/8, 127/8, 172.16/12, 192.168/16 or 169.254/16 (no leading zeros),
+    `localhost`, or an mDNS name `*.local`. Anything else — IPv6, a public
+    address, `orbiter.lan`, `orbiter.local.` — is refused with 400."""
+    h = host.lower()
+    octets = h.split(".")
+    if len(octets) == 4 and all(o.isascii() and o.isdigit() and len(o) <= 3 for o in octets):
+        if any(int(o) > 255 or (len(o) > 1 and o[0] == "0") for o in octets):
+            return False
+        a, b = int(octets[0]), int(octets[1])
+        return (a in (10, 127) or (a == 172 and 16 <= b <= 31)
+                or (a == 192 and b == 168) or (a == 169 and b == 254))
+    return h == "localhost" or (h.endswith(".local") and all(
+        _MDNS_LABEL.fullmatch(x) for x in h[: -len(".local")].split(".")))
+
+
+def hosted_clock_url(rig: str) -> str:
+    """The clock URL for the rig at ``rig`` (`host` or `host:port`, as the
+    proxy talks to it), in a form the phone accepts: the rig's IPv4 address,
+    resolved here — a name like `orbiter` or `orbiter.lan` the phone refuses,
+    and `orbiter.local` it would have to resolve over mDNS itself. Raises
+    `RecordError` (status 400, nothing opened) naming the address when there
+    is no such address."""
+    parts = urlsplit(f"//{rig}")
+    try:
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        host, port = None, None
+    if not host:
+        raise RecordError(f"the rig address {rig!r} is not a host the capture node can use "
+                          "for its clock", 400)
+    try:
+        ip = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except (OSError, UnicodeError):
+        ip = None
+    if ip is None or not phone_accepts_host(ip):
+        raise RecordError(
+            f"the rig at {rig!r} is not reachable for the phone's clock: it has "
+            f"{'no IPv4 address' if ip is None else 'the address ' + ip + ', not a local one'}"
+            " (the phone takes only 10/8, 172.16/12, 192.168/16, 169.254/16 and 127/8)", 400)
+    return f"http://{ip}{f':{port}' if port else ''}{_CLOCK_PATH}"
 
 
 def _hosted_camera(camera: Any) -> Any:
@@ -732,9 +786,9 @@ class EasyScannerNode(CameraStreamerNode):
         return str(why) if why else None
 
     async def record_open(self, rec_id: str, rig: str, film: dict[str, Any]) -> dict[str, Any]:
+        clock = await asyncio.to_thread(hosted_clock_url, rig)
         return await self._record_post(
-            "open", {"rec_id": rec_id, "clock": f"http://{rig}{_CLOCK_PATH}", **film},
-            _RECORD_OPEN_TIMEOUT_S)
+            "open", {"rec_id": rec_id, "clock": clock, **film}, _RECORD_OPEN_TIMEOUT_S)
 
     async def _record_post(self, op: str, body: dict[str, Any],
                            timeout: float) -> dict[str, Any]:
@@ -1051,8 +1105,10 @@ async def record_refusal() -> str | None:
 
 async def record_open(rec_id: str, rig: str, film: dict[str, Any]) -> dict[str, Any]:
     """Open recording ``rec_id``: the node sets the encoder up on the locked
-    camera and starts logging the rig at ``rig`` (its address) — a hosted
-    node, its clock exchanges with that rig's `GET /poses?max=0`. ``film`` is
+    camera. On today's wire it starts logging the rig at ``rig`` (its
+    address); a hosted node instead makes clock exchanges with that rig's
+    `GET /poses?max=0`, at the rig's IPv4 address as resolved here (400 when
+    it has none the phone accepts) and leaves the samples to the server. ``film`` is
     `chunk_s`, `fps`, `bitrate`, `bitrate_mode` and, when not the locked
     profile's, `exposure_ns` / `iso`. Opening the same open id again is
     answered as it is. Raises `RecordError` — 409 another recording is open,

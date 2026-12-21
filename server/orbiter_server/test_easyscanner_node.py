@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import re
+import socket
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -44,8 +45,14 @@ GEOMETRY = {"calibration": [3125.0, 3125.0, 2040.0, 1530.0, 0.0],
             "distortion": [0.01, -0.02, 0.0, 0.0, 0.0]}
 #: The camera clock is the rig's, in ns, plus this.
 CAMERA_MINUS_RIG_NS = 218_000_000_000_000
+#: The keys of `/record/open` (HOSTED.md); the phone ignores any other. The
+#: server must send these and no more.
 OPEN_KEYS = {"rec_id", "chunk_s", "fps", "bitrate", "bitrate_mode", "exposure_ns", "iso",
              "imu_hz", "clock"}
+#: `HostedRecorder.ROUTES`, as `/capabilities` lists them.
+RECORD_ROUTES = ["POST /record/open", "POST /record/start", "POST /record/stop",
+                 "POST /record/close", "GET /record/{rec_id}",
+                 "GET /record/{rec_id}/files/{name}", "DELETE /record/{rec_id}/files/{name}"]
 
 
 def sha(data: bytes) -> str:
@@ -53,13 +60,31 @@ def sha(data: bytes) -> str:
 
 
 def local_url(url: str) -> bool:
-    """HOSTED.md, "The reference": http, a host on the local network."""
-    p = urlparse(url)
-    host = p.hostname or ""
-    private = re.fullmatch(r"(10|127)\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|169\.254\.\d+\.\d+"
-                           r"|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+", host)
-    return (p.scheme == "http" and not p.username and not p.fragment
-            and bool(private or host == "localhost" or host.endswith(".local")))
+    """The phone's rule for a clock URL (HOSTED.md, "The reference";
+    EasyScanner's `LocalAddress.httpUrl`): `http://`, an IPv4 literal on the
+    local network (no leading zeros) or `localhost` or a `*.local` name, an
+    optional port, no user name, no fragment."""
+    if not url.lower().startswith("http://") or any(c <= " " or ord(c) >= 0x7F for c in url):
+        return False
+    rest = url[7:]
+    authority = re.split(r"[/?]", rest, maxsplit=1)[0]
+    if "#" in rest or "@" in authority:
+        return False
+    host, colon, port = authority.partition(":")
+    if colon and not (port.isascii() and port.isdigit() and len(port) <= 5
+                      and 1 <= int(port) <= 65535):
+        return False
+    host = host.lower()
+    octets = host.split(".")
+    if len(octets) == 4 and all(o.isascii() and o.isdigit() and len(o) <= 3 for o in octets):
+        if any(int(o) > 255 or (len(o) > 1 and o[0] == "0") for o in octets):
+            return False
+        a, b = int(octets[0]), int(octets[1])
+        return (a in (10, 127) or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+                or (a == 169 and b == 254))
+    label = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
+    return host == "localhost" or (host.endswith(".local") and all(
+        label.fullmatch(x) for x in host[:-len(".local")].split(".")))
 
 
 class HostedPhone:
@@ -99,7 +124,7 @@ class HostedPhone:
     def status(self) -> dict[str, Any]:
         locked = self.mode == "locked"
         return {"app": "easyscanner", **self.status_extra,
-                "app_version": "0.5.0+installed.20261221T1200Z", "state": "ready",
+                "app_version": "0.6.0", "state": "ready",
                 "mode": self.mode, "settled": locked, "settle_issues": [],
                 "control_op": None, "last_error": None, "camera_id": "0",
                 "still_size": [4080, 3060], "profile": self.profile(),
@@ -114,7 +139,7 @@ class HostedPhone:
 
     def capabilities(self) -> dict[str, Any]:
         record = None if self.refusal else {
-            "version": 3, "routes": ["POST /record/open"], "idle_close_s": 60,
+            "version": 3, "routes": RECORD_ROUTES, "idle_close_s": 60,
             "files": ["video_NNNN.mp4", "video_NNNN.json", "imu_NNNN.bin",
                       "clock_NNNN.jsonl", "run.json"],
             "imu": {"kinds": [1, 2, 3, 4], "max_hz": 500}}
@@ -145,7 +170,9 @@ class HostedPhone:
                     "url": rec["clock"], "exchanges": len(self.exchanges), "failed": 0,
                     "last_delay_ns": 2_100_000, "last_error": None},
                 "frames": 30 * self.chunks, "chunks": self.chunks, "physical_ids": [],
-                "error": None, "imu": None,
+                "error": None,
+                **({"imu": {"requested_hz": rec["imu_hz"], "chunks": 0, "samples": 0,
+                            "dropped": 0, "error": None}} if rec.get("imu_hz") else {}),
                 **({"outcome": "done", "reason": ""} if closed else {})}
 
     # ── the clock ──
@@ -162,6 +189,17 @@ class HostedPhone:
             line["boot"] = got["boot"]
         self.exchanges.append(line)
         return True
+
+    def clock_files(self) -> dict[str, bytes]:
+        """A new `clock_NNNN.jsonl` for every `chunk_s` of camera time, the
+        first one at the recording's first exchange."""
+        span = int(float(self.rec["chunk_s"] or 5) * 1e9)
+        first = self.exchanges[0]["t1_ns"] if self.exchanges else 0
+        bins: dict[int, list[str]] = {}
+        for x in self.exchanges:
+            bins.setdefault((x["t1_ns"] - first) // span, []).append(json.dumps(x) + "\n")
+        return {f"clock_{n + 1:04d}.jsonl": "".join(rows).encode()
+                for n, rows in sorted(bins.items())} or {"clock_0001.jsonl": b""}
 
     def end_stretch(self) -> None:
         if self.rec["state"] == "filming":
@@ -204,7 +242,10 @@ class HostedPhone:
                 return httpx.Response(400, json={"error": "bad id"})
             if sid in self.shots:
                 return httpx.Response(200, json=self.shots[sid])
-            if filming or self.mode != "locked":
+            if filming:
+                return httpx.Response(409, json={"error": "filming: a still is taken between "
+                                                          "the stretches, after POST /record/stop"})
+            if self.mode != "locked":
                 return httpx.Response(409, json={"error": "no locked profile"})
             jpeg = b"\xff\xd8jpeg-" + sid.encode() + b"\xff\xd9"
             self.jpegs[sid] = jpeg
@@ -241,8 +282,6 @@ class HostedPhone:
         if self.refusal:
             return httpx.Response(503, json={"error": self.refusal})
         if path == "/record/open":
-            if set(body) - OPEN_KEYS:
-                return httpx.Response(400, json={"error": f"unknown {sorted(set(body) - OPEN_KEYS)}"})
             rec_id, clock = body.get("rec_id"), body.get("clock")
             if not (isinstance(rec_id, str) and ID.fullmatch(rec_id)) \
                     or rec_id in ("open", "start", "stop", "close"):
@@ -251,7 +290,8 @@ class HostedPhone:
                 return httpx.Response(400, json={"error": f"clock {clock!r} is not on the LAN"})
             if self.rec and self.rec["state"] != "closed":
                 return httpx.Response(409, json={"error": "another recording is open"})
-            self.rec = {"rec_id": rec_id, "state": "open", "clock": clock}
+            self.rec = {"rec_id": rec_id, "state": "open", "clock": clock,
+                        "chunk_s": body.get("chunk_s"), "imu_hz": body.get("imu_hz")}
             if clock is not None and not self.exchange():
                 self.rec = None
                 return httpx.Response(502, json={"error": "the clock reference did not answer"})
@@ -260,17 +300,20 @@ class HostedPhone:
             return httpx.Response(200, json=self.answer())
         if path in ("/record/start", "/record/stop", "/record/close"):
             op = path.rsplit("/", 1)[1]
+            known = self.rec["rec_id"] if self.rec else None
+            if op == "close" and body.get("rec_id") not in (None, known):
+                return httpx.Response(404, json={"error": f"no recording {body['rec_id']}"})
             if not self.rec or body.get("rec_id", self.rec["rec_id"]) != self.rec["rec_id"]:
                 return httpx.Response(409, json={"error": "not the recording open"})
             if op == "close":
                 if self.rec["state"] != "closed":
                     self.end_stretch()
                     self.exchange()
-                    self.files["clock_0001.jsonl"] = "".join(
-                        json.dumps(x) + "\n" for x in self.exchanges).encode()
+                    clock_files = self.clock_files()
+                    self.files.update(clock_files)
                     self.files["run.json"] = json.dumps({
                         "ended_utc": "2026-12-21T12:03:04Z", "outcome": "done", "reason": "",
-                        "video_chunks": self.chunks, "clock_chunks": 1, "physical_ids": [],
+                        "video_chunks": self.chunks, "clock_chunks": len(clock_files), "physical_ids": [],
                         "film": []}).encode()
                     self.rec["state"] = "closed"
             elif self.rec["state"] == "closed":
@@ -330,7 +373,7 @@ def test_a_hosted_phone_is_a_capture_node_of_its_own_wire(phone: HostedPhone) ->
     run(camera_io.monitor.refresh())
     assert (model.camera_kind, model.camera_quarter_turns) == ("capture_node", 1)
     node = model.camera_node
-    assert node["version"] == "0.5.0+installed.20261221T1200Z"
+    assert node["version"] == "0.6.0"
     assert (node["protocol"], node["protocol_version"]) == ("easyscanner.hosted", 1)
     assert (node["mode"], node["thermal"], node["profile"]["iso"]) == ("locked", "none", 200)
 
@@ -561,3 +604,161 @@ def test_imu_and_clock_files_are_fetched_and_freed(
     assert sorted(phone.deleted) == ["clock_0001.jsonl", "imu_0001.bin", "video_0001.mp4"]
     assert list(phone.files) == ["notes.txt"]          # not a sweep file: left alone
 
+
+
+# ── the clock URL: what the phone accepts ───────────────────────────────
+
+
+@pytest.mark.parametrize(("rig", "url"), [
+    ("192.168.0.148", "http://192.168.0.148/poses?max=0"),
+    ("192.168.0.148:8080", "http://192.168.0.148:8080/poses?max=0"),
+    ("10.1.2.3", "http://10.1.2.3/poses?max=0"),
+    ("127.0.0.1", "http://127.0.0.1/poses?max=0"),
+    ("localhost", "http://127.0.0.1/poses?max=0"),
+    ("orbiter.local", "http://192.168.0.148/poses?max=0"),        # resolved here, not by the phone
+    ("orbiter", "http://192.168.0.148/poses?max=0"),
+    ("orbiter.lan:81", "http://192.168.0.148:81/poses?max=0"),
+    ("orbiter.local.", "http://192.168.0.148/poses?max=0"),
+])
+def test_the_clock_url_is_the_rig_s_ipv4_address_in_the_phone_s_terms(
+    monkeypatch: pytest.MonkeyPatch, rig: str, url: str,
+) -> None:
+    def resolve(host: str, *_a: Any, **_k: Any) -> list[Any]:
+        if host in ("orbiter", "orbiter.lan", "orbiter.local", "orbiter.local."):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.0.148", 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                 ("127.0.0.1" if host == "localhost" else host, 0))]
+
+    monkeypatch.setattr(camera_io.socket, "getaddrinfo", resolve)
+    got = camera_io.hosted_clock_url(rig)
+    assert got == url and local_url(got)
+
+
+@pytest.mark.parametrize(("rig", "said"), [
+    ("8.8.8.8", "8.8.8.8"),                     # public
+    ("[::1]", "no IPv4"),
+    ("[::1]:8080", "no IPv4"),
+    ("nowhere.lan", "no IPv4"),                 # does not resolve
+    ("010.0.0.1", "not a local"),               # leading zero: octal to some resolvers
+    ("", "not a host"),
+    ("host:notaport", "not a host"),
+])
+def test_a_rig_the_phone_would_refuse_is_refused_here_naming_the_address(
+    monkeypatch: pytest.MonkeyPatch, rig: str, said: str,
+) -> None:
+    def resolve(host: str, *_a: Any, **_k: Any) -> list[Any]:
+        if host in ("::1", "nowhere.lan"):
+            raise socket.gaierror("no such host")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, 0))]
+
+    monkeypatch.setattr(camera_io.socket, "getaddrinfo", resolve)
+    with pytest.raises(camera_io.RecordError, match=said) as err:
+        camera_io.hosted_clock_url(rig)
+    assert err.value.status == 400
+    if rig:
+        assert repr(rig) in str(err.value) or rig.strip("[]").split(":")[0] in str(err.value)
+
+
+@pytest.mark.parametrize(("host", "ok"), [
+    ("192.168.1.2", True), ("10.0.0.1", True), ("172.16.0.1", True), ("172.31.255.255", True),
+    ("169.254.1.1", True), ("127.0.0.1", True), ("localhost", True), ("orbiter.local", True),
+    ("172.32.0.1", False), ("8.8.8.8", False), ("192.169.0.1", False), ("010.0.0.1", False),
+    ("256.0.0.1", False), ("orbiter", False), ("orbiter.lan", False), ("orbiter.local.", False),
+    ("::1", False), ("a_b.local", False), (".local", False),
+])
+def test_the_phone_s_host_rule_is_mirrored(host: str, ok: bool) -> None:
+    assert camera_io.phone_accepts_host(host) is ok
+    assert local_url(f"http://{host}/poses") is ok if ":" not in host else True
+
+
+def test_a_scan_with_a_hostname_rig_sends_the_resolved_clock_url(
+    bench: Bench, hosted: HostedPhone, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    monkeypatch.setattr(esp, "base_url", "http://orbiter:8080")
+    monkeypatch.setattr(camera_io.socket, "getaddrinfo", lambda host, *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (RIG_IP, 0))])
+    seen: list[str] = []
+    bare = hosted.reference                  # insists on the bare address: give it that
+
+    def reference(url: str) -> dict[str, Any]:
+        seen.append(url)
+        assert local_url(url)
+        return bare(f"http://{RIG_IP}/poses?max=0")
+
+    hosted.reference = reference
+    run(scan(bench, with_sweeps()))
+    assert set(seen) == {f"http://{RIG_IP}:8080/poses?max=0"}
+    assert hosted.opened["clock"] == f"http://{RIG_IP}:8080/poses?max=0"
+    assert set(hosted.opened) <= OPEN_KEYS      # what the server sent: the v1 keys, no more
+
+
+def test_a_rig_with_no_address_the_phone_takes_refuses_the_scan_before_recording(
+    bench: Bench, hosted: HostedPhone, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    monkeypatch.setattr(esp, "base_url", "http://8.8.8.8")
+    with pytest.raises(Exception, match="8.8.8.8.*not a local one"):
+        run(scan(bench, with_sweeps()))
+    assert "POST /record/open" not in hosted.calls and bench.timeline == []
+
+
+# ── what the phone says is passed on ─────────────────────────────────────
+
+
+def test_a_409_on_a_still_is_the_phone_s_own_words(phone: HostedPhone) -> None:
+    phone.mode = "metering"
+    with pytest.raises(camera_io.ShotError, match=r"not locked \(no locked profile\).*lock it first"):
+        run(camera_io.trigger_shot("s1", {}))
+    phone.mode = "locked"
+    phone.rec = {"rec_id": "r1", "state": "filming", "clock": None}
+    with pytest.raises(camera_io.ShotError) as err:
+        run(camera_io.trigger_shot("s2", {}))
+    assert "filming" in str(err.value) and "lock it first" not in str(err.value)
+
+
+def test_the_app_s_calibration_holds_only_near_the_focus_of_the_still() -> None:
+    caps = {"intrinsics": CALIB}
+    near = {"frame": {"focus_diopters": 2.3}}
+    far = {"frame": {"focus_diopters": 2.6}}          # the phone left `intrinsics` out of it
+    assert calibration.starting_camera((2560, 1920), near, caps)[1]["source"] == "capture_node"
+    assert calibration.starting_camera((2560, 1920), far, caps)[1]["source"] != "capture_node"
+    # a calibration that says nothing of its focus cannot be shown to hold at a known one
+    no_focus = {"intrinsics": {k: v for k, v in CALIB.items() if k != "focus_diopters"}}
+    assert calibration.starting_camera((2560, 1920), near, no_focus)[1]["source"] != "capture_node"
+    # today's wire: no focus on either side, taken as before
+    assert calibration.starting_camera((2560, 1920), {}, no_focus)[1]["source"] == "capture_node"
+
+
+def test_the_clock_and_imu_files_are_in_the_inventory_and_the_upload(tmp_path: Path) -> None:
+    import scanlab_upload
+    import session_store
+
+    sweep = tmp_path / "sweep"
+    sweep.mkdir()
+    for name in ("video_0001.mp4", "clock_0001.jsonl", "imu_0001.bin", "run.json", "other.txt"):
+        (sweep / name).write_bytes(b"x")
+    assert set(session_store._sweep_files(tmp_path)) == {
+        "video_0001.mp4", "clock_0001.jsonl", "imu_0001.bin", "run.json"}
+    assert scanlab_upload.SWEEP_FILE.fullmatch("clock_0002.jsonl")
+    assert scanlab_upload.SWEEP_FILE.fullmatch("imu_0001.bin")
+
+
+# ── the fake is the phone ────────────────────────────────────────────────
+
+
+def test_a_clock_file_per_chunk_of_camera_time(
+    phone: HostedPhone, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t = iter(range(0, 100_000_000, 4_000_000))      # 4 s of rig time per exchange
+    phone.reference = lambda url: {"t2_us": next(t), "t3_us": 0}
+    monkeypatch.setattr(camera_io.socket, "getaddrinfo", lambda h, *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (RIG_IP, 0))])
+    run(camera_io.record_open("r1", RIG_IP, {"chunk_s": 5.0, "fps": 30, "bitrate": 80_000_000}))
+    assert "imu" not in phone.answer()                  # no imu_hz: no key
+    run(camera_io.record_start("r1"))
+    run(camera_io.record_stop("r1"))
+    run(camera_io.record_close("r1"))
+    assert sorted(n for n in phone.files if n.startswith("clock_")) == [
+        "clock_0001.jsonl", "clock_0002.jsonl", "clock_0003.jsonl"]
+    with pytest.raises(camera_io.RecordError) as err:
+        run(camera_io.record_close("never-opened"))
+    assert err.value.status == 404

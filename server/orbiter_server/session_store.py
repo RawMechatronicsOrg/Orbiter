@@ -475,7 +475,7 @@ def _sweep_files(sdir: Path) -> dict[str, int]:
     if not sweep.is_dir():
         return {}
     return dict(sorted((e.name, e.stat().st_size) for e in os.scandir(sweep)
-                       if e.is_file() and _SWEEP_FILE.fullmatch(e.name)))
+                       if e.is_file() and _NODE_FILE.fullmatch(e.name)))
 
 
 def _inventory(sdir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
