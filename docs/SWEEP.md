@@ -436,10 +436,12 @@ node that lists `record` in its `/capabilities`, when the rig reports no
 laser, or no light of `sweep.light`.
 
 1. Open a recording on the capture node (`POST /record/open`, below) with the
-   rig's address, before the scan is created and before anything moves: a
-   node that will not film refuses the scan here, with its reason, at no
-   cost. The node starts polling the rig's `GET /poses` and keeps doing so
-   until the recording is closed, so the clock fit sees the whole scan.
+   rig's address (a hosted node: a clock URL on the rig), before the scan is
+   created and before anything moves: a node that will not film refuses the
+   scan here, with its reason, at no cost. The node starts polling the rig's
+   `GET /poses` and keeps doing so until the recording is closed, so the
+   clock fit sees the whole scan. From the scan's start to the close the
+   server logs the rig's samples too ([Two wires](#two-wires-one-scan)).
 2. Lights off, laser off, as for any plan that lights its own photographs. Then,
    on a calibrated rig, one photograph of the platform's tiles between the
    rings, as every scan starts (`server/README.md`, "Geometry calibration").
@@ -555,6 +557,62 @@ their shot records, whose `sensor_timestamp_ns` is on the same clock as the
 frames. Recordings survive a restart of the node and are then served as
 closed.
 
+#### Two wires, one scan
+
+The capture node is a phone app on `camera_url`, and two wires are spoken
+there. The server asks `GET /status` and picks the adapter for the wire it
+names (`server/orbiter_server/camera_io.py`); the scan runs the same way on
+either.
+
+| `GET /status` says | Adapter | What it is |
+|---|---|---|
+| `"app": "camerastreamer"` | `CameraStreamerNode` | Today's wire: the CameraStreamer app, and EasyScanner up to its hosted mode (it adds `"vendor": "easyscanner"`). Everything above in this section is this wire |
+| `"protocol": "easyscanner.hosted"`, `"protocol_version": 1` | `EasyScannerNode` | EasyScanner's hosted mode. The protocol is the app's own: its `docs/HOSTED.md` (protocol and its "Changes from today's wire" table) |
+| `"app": "easyscanner"` in another protocol or version | `RefusedNode` | A capture node, never taken for IP Webcam: every operation, and the scan, is refused with that reason |
+| anything else that answers | — | IP Webcam |
+
+The answer is kept per URL; the camera monitor asks again every 2 s, and an
+operation asks once when nothing is known yet.
+
+The hosted wire differs where HOSTED.md says: `X-Sha256` on stills and
+files, the app's calibration as `intrinsics` in a shot record and in
+`/capabilities` (the geometry calibration starts from it), `/preview` for the
+preview, `/tilt` for the phone's orientation, `capabilities.record_refusal`,
+`app_version` in `/status`. Its recording is opened with a clock URL in place
+of the rig's address: the server passes `http://<rig>/poses?max=0`, the rig's
+pose log with no samples, which answers `t2_us`, `t3_us` and `boot`. The node
+logs only those exchanges, `clock_NNNN.jsonl` (`x` lines), and the rig's
+samples are the server's to log. Its `camera` block is stored in the layout
+above: the phone's geometry (`geometry` there) as `intrinsics`, the app's
+calibration as `app_intrinsics`; its `clock` block as `sweep.clock`.
+
+**The server's log of the rig** (`server/orbiter_server/rig_log.py`), on
+either wire. From the scan's start until after the close, a thread of its
+own (not the event loop: a busy loop would let the rig's 5 s ring run over)
+reads `GET /poses?after=…&max=256` every 0.25 s, at once again after a full
+page, and writes `sweep/rig_server_0001.jsonl`: an `epoch` line
+(`{"k":"epoch","boot","hz","t2_us"}`) for every rig boot, then that boot's
+`s`, `ev` and `gap` lines as in `rig_NNNN.jsonl`, and no `x` line (its own
+exchanges are on the server's clock, which no frame is stamped on). No
+sample, no file; a rig whose `/health` lists no `capabilities.poses` is not
+polled.
+
+After the last files are fetched:
+
+- **today's wire**: the node's `rig_NNNN.jsonl` is processing's log, kept as
+  it came; `rig_server_0001.jsonl` stays beside it, for comparison;
+- **hosted**: the node's exchanges and the server's samples are joined into
+  `rig_NNNN.jsonl`, one file per rig boot (an exchange belongs to the boot
+  it names), each in ESP-time order, every file after the first opened by a
+  `reboot` line. `sweep.py` reads it as it reads a node's own log. The
+  node's `clock_NNNN.jsonl` and the server's log stay beside it. Exchanges of
+  a boot the server has no sample of get a file of their own at the end
+  (processing drops an epoch without samples).
+
+A recording's IMU files (`imu_NNNN.bin`, only when asked for with
+`imu_hz`, which the server does not send yet) are fetched and freed like the
+rest, never left on the node.
+
 If the node gets no `/record` or `/shots` request for 60 s (`idle_close_s`;
 `/status` does not count) it stops filming and closes, as `failed` with the
 reason in `run.json`; the rig's lease expiry already stops the spin and the
@@ -584,16 +642,23 @@ the scan ended.
 
 ```
 scans/<scan_id>/manifest.json     as always, plus "sweep": {plan, camera, segments, files, ...}
-scans/<scan_id>/sweep/...         the node's files, as fetched
+scans/<scan_id>/sweep/...         the node's files, as fetched; rig_server_0001.jsonl,
+                                  the server's log of the rig; for a hosted node
+                                  rig_NNNN.jsonl, its clock joined with that log
 captures/<capture_id>/...         the photographs, as always
 ```
 
 `sweep`: `{"rec_id", "plan", "step_hz", "lead_deg", "camera", "rig",
-"direction", "segments", "files": [{"name", "size", "sha256"}], "closed":
-{"state", "outcome", "reason", "frames", "chunks", "physical_ids", "error"},
-"left_on_node", "fetch_error"}` (`camera` and `rig` as the node answered the
-close, its final statistics; `closed` from the same answer, or `{"error"}`
-when the close did not go through).
+"clock", "direction", "segments", "files": [{"name", "size", "sha256"}],
+"closed": {"state", "outcome", "reason", "frames", "chunks", "physical_ids",
+"error"}, "left_on_node", "fetch_error", "rig_log", "rig_merge"}` (`camera`,
+`rig` and `clock` as the node answered the close, its final statistics —
+`rig` from today's wire, `clock` from a hosted node; `closed` from the same
+answer, or `{"error"}` when the close did not go through). `rig_log`: the
+server's log of the rig, `{"file", "address", "polls", "failed", "samples",
+"events", "gaps", "epochs", "last_error"}`, null when the rig was not
+polled; `rig_merge`: what the join wrote for a hosted node, `{"files",
+"exchanges", "samples", "epochs", "error"}`, else null.
 
 `sweep.segments`: `[{"from": i, "to": j, "el_deg", "az_from_deg",
 "az_to_deg", "turned_deg", "started", "ended", "outcome", "direction",

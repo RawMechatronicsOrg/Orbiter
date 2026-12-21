@@ -85,7 +85,7 @@ docker run --rm -p 8000:8000 \
 |----------|---------|---------|
 | `ORBITER_STORAGE_DIR` | `./data` | Root for `scans/` + `captures/` + `sessions/` (host API). |
 | `ORBITER_ESP_IP` | `orbiter.local` | ESP32 firmware host (mDNS auto-discovery or the UI override it). |
-| `ORBITER_CAMERA_URL` | empty | The phone, `http://phone-ip:8080`: a CameraStreamer capture node (recognised automatically) or IP Webcam. |
+| `ORBITER_CAMERA_URL` | empty | The phone, `http://phone-ip:8080`: a capture node — today's CameraStreamer wire, or EasyScanner's hosted protocol (`easyscanner.hosted` v1) — recognised automatically (docs/SWEEP.md, "Two wires, one scan"), or IP Webcam. |
 | `ORBITER_PORT` | `8000` | Bound port. |
 | `ORBITER_HOST_TOKEN` | empty | Bearer token demanded on every `/host` route; empty = none. |
 | `ORBITER_HOST_MAX_PHOTO_BYTES` | `33554432` | Largest JPEG the host API takes. |
@@ -111,8 +111,9 @@ docker run --rm -p 8000:8000 \
       .scanlab.json           # only with ORBITER_SCANLAB_URL: whether the scan is in ScanLab yet
       sfm_priors.json         # written by POST /sfm_priors
       sweep/                  # a scan with sweeps (motion_plan.discrete.sweep): the
-                              # capture node's video chunks, sidecars, rig log and
-                              # run.json, fetched and checked (docs/SWEEP.md)
+                              # capture node's video chunks, sidecars, rig or clock
+                              # log and run.json, fetched and checked, and the
+                              # server's own log of the rig (docs/SWEEP.md)
   captures/
     <capture_id>/
       original.jpg
