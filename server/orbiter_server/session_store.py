@@ -470,12 +470,14 @@ def put_sweep(session_id: str, name: str, tmp: Path, size: int,
 
 
 def _sweep_files(sdir: Path) -> dict[str, int]:
-    """The sweep files present, name → size in bytes, sorted by name."""
+    """The sweep files present, name → size in bytes, sorted by name: the
+    host API's own rule (`_SWEEP_FILE`, the names `_sweep_name` accepts), not
+    a capture node's (`_NODE_FILE`)."""
     sweep = sdir / SWEEP_DIR
     if not sweep.is_dir():
         return {}
     return dict(sorted((e.name, e.stat().st_size) for e in os.scandir(sweep)
-                       if e.is_file() and _NODE_FILE.fullmatch(e.name)))
+                       if e.is_file() and _SWEEP_FILE.fullmatch(e.name)))
 
 
 def _inventory(sdir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
