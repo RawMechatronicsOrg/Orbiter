@@ -569,7 +569,7 @@ def test_nothing_moves_without_an_el_zero_a_camera_or_a_valid_map(
 def test_a_run_is_refused_while_the_phone_drives(bench: Bench) -> None:
     bench.rig.hold(PHONE)
     model.update(encoder_zero_initialized=True)
-    with pytest.raises(EspHeld, match="EasyScanner on Pixel"):
+    with pytest.raises(EspHeld, match="a phone app"):
         run(commands.dispatch("calibrate_geometry", {"preset": "quick"}))
     assert bench.moves == [] and bench.shots == []
     assert bench.rig.holder["owner"] == "phone-7f3a" and model.calibration_running is False
@@ -696,7 +696,7 @@ def test_a_take_over_during_the_sweep_ends_the_run_at_once(bench: Bench) -> None
         await until(lambda: bench.waiting == 1, running)
         bench.rig.hold(PHONE)                        # the phone forces a take-over
         await esp.fetch_state()                      # …and the server hears of it
-        with pytest.raises(commands.CommandError, match="taken over by EasyScanner on Pixel"):
+        with pytest.raises(commands.CommandError, match="taken over by a phone app"):
             await running
 
     run(go())

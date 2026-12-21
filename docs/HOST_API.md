@@ -20,6 +20,12 @@ The self-hosted host is the Orbiter server. The routes live in
 Reconstruction is not part of this API yet. See
 [Planned: reconstruction](#planned-reconstruction) at the end.
 
+**Status: dormant.** EasyScanner, the phone app this API was written for, no
+longer pushes its sessions here: it keeps them on the phone (and copies them
+to the phone's Download folder), in a format of its own
+(`easyscanner.scan.v1`). The routes and their tests stay, unchanged, for another client that
+wants to push a session; nothing in the scan flow calls them.
+
 ## What a session is
 
 A session is a directory in the format `orbiter.native.photo_session.v1`, the

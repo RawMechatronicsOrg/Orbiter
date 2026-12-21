@@ -14,13 +14,18 @@ reference for the one that uses the result:
 | part | what it does | where |
 |---|---|---|
 | firmware | samples both encoders at a fixed rate, time-stamps every sample in microseconds, serves them | `firmware/main/` (`GET /poses`) |
-| phone (EasyScanner) | the master: drives the rig, films, cuts the film into chunks, logs the machine samples, uploads both while filming | EasyScanner app, sweep mode |
-| host | stores the chunks and logs as they arrive, as part of a phone session | `server/orbiter_server/routes/host.py`, [HOST_API.md](HOST_API.md) |
+| server | the master: drives the rig and the capture node, stores the film and the logs in the scan | `server/orbiter_server/scan_task.py`, [Scan with sweeps](#scan-with-sweeps) |
+| capture node (a phone) | films the stretches the server asks for, cuts the film into chunks, logs the clock exchanges with the rig | [Capture node: recording](#capture-node-recording) |
 | processing | turns frames + samples into a point cloud | offline, on the host's GPU |
 
-The phone is the master, as everywhere in the host API: the host never calls
-the phone, and the phone keeps everything on its own storage until the host
-has confirmed it.
+**Superseded: the phone as the master.** This document first described a
+sweep the phone app ran on its own — it drove the rig, filmed and uploaded the
+result to the host API ([Phone: what a sweep records](#phone-what-a-sweep-records)
+to [Host: storing a sweep](#host-storing-a-sweep)). The phone app no longer
+drives sweeps: the server runs every sweep as part of a scan
+([Scan with sweeps](#scan-with-sweeps)), and the capture node films. Those
+sections stay for the file formats they define (the server stores the same
+files) and for sessions recorded that way.
 
 ## Clocks
 
@@ -148,6 +153,10 @@ default length). The AS5600's own filter adds a fixed lag of a few
 milliseconds that the stamp does not include: at 3 deg/s, 0.01 deg.
 
 ## Phone: what a sweep records
+
+*Superseded as a way to run a sweep (the phone app no longer drives one, see
+the note at the top); the files below are still the ones a scan with sweeps
+stores.*
 
 A sweep is a phone session (`orbiter.native.photo_session.v1`, the format the
 host API already takes) with a `sweep/` directory beside the usual files. A
@@ -313,6 +322,9 @@ Written once when the sweep ends, however it ends:
 
 ## Phone: running a sweep
 
+*Superseded: the phone app no longer drives the rig. The server runs the
+sweeps of a scan ([Scan with sweeps](#scan-with-sweeps)).*
+
 1. Lights off, laser off. Claim the control lease and keep renewing it.
 2. Open the camera with the sweep's fixed profile (manual exposure, ISO and
    focus, white balance locked, OIS and video stabilisation off, zoom 1.0) and
@@ -333,6 +345,9 @@ to the upload at once (the session is open, so the upload sends what is there
 and comes back for more); the host has most of the sweep before it ends.
 
 ## Host: storing a sweep
+
+*Superseded with the phone-driven sweep: no phone app uploads sweeps now. The
+routes stay, dormant.*
 
 See [HOST_API.md](HOST_API.md), "Sweep files". In short:
 `PUT /host/sessions/{id}/sweep/{name}` stores one file of `sweep/`, by the

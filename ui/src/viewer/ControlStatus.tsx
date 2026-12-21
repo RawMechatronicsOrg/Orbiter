@@ -1,8 +1,9 @@
 /**
  * Who is driving the rig, and the two controls that go with sharing it.
  *
- * A phone app talks to the rig's ESP32 directly, beside this server. The
- * firmware arbitrates with a control lease; the server mirrors the holder
+ * Another client (a script, a second server, a phone app) may talk to the
+ * rig's ESP32 directly, beside this server. The firmware arbitrates with a
+ * control lease; the server mirrors the holder
  * into `model.control` and marks a command the firmware refused as `held`.
  *
  *   ControlStatus (top bar) — STOP, always there: the firmware takes a stop

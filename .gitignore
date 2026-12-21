@@ -63,6 +63,8 @@ colmap/masks/models/
 server/Orbiter.glb
 # Scan-session storage (manifests, captures, persisted ModelState).
 server/data/
+# The same runtime state, where a server started from its package folder puts it.
+server/orbiter_server/data/
 
 # ── native/ scanner (native/) ────────────────────────────────────────────
 # Clouds written by the scan panel — regenerable, never commit.

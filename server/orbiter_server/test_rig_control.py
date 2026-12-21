@@ -26,7 +26,7 @@ from orbiter_model import model
 from routes import command as command_route
 from ws_hub import hub
 
-PHONE = {"owner": "phone-7f3a", "label": "EasyScanner on Pixel"}
+PHONE = {"owner": "phone-7f3a", "label": "a phone app"}
 MOTOR_CAL = {"active": False,
              "az": {"valid": True, "steps_per_deg": 61.2, "max_speed_dps": 40.0, "dir_sign": -1},
              "el": {"valid": True, "steps_per_deg": 90.0, "max_speed_dps": 6.0, "dir_sign": 1}}
@@ -224,7 +224,7 @@ def test_state_carries_light_laser_and_who_holds_control(rig: FakeRig) -> None:
     rig.hold(PHONE, ttl=17.5)
     run(hydrate())
     assert (model.light, model.laser) == ("cross", True)
-    assert model.control == {"owner": "phone-7f3a", "label": "EasyScanner on Pixel",
+    assert model.control == {"owner": "phone-7f3a", "label": "a phone app",
                              "expires_in_s": 17.5, "mine": False}
     assert model.motors_on is True   # the fields it always carried still arrive
     assert model.rig_features == {
@@ -406,7 +406,7 @@ def test_a_command_refused_as_held_says_who_holds_the_rig(rig: FakeRig) -> None:
     with pytest.raises(EspHeld) as held:
         run(commands.dispatch("motors", {"enabled": True}))
     assert held.value.holder == {**PHONE, "expires_in_s": 42.0}
-    assert "EasyScanner on Pixel" in str(held.value) and "42 s" in str(held.value)
+    assert "a phone app" in str(held.value) and "42 s" in str(held.value)
     # Told once, not hammered: `held` is not the runner's transient 409 busy.
     assert len(rig.posts("/motors")) == 1
 
@@ -435,7 +435,7 @@ def test_the_ui_is_told_who_holds_the_rig(rig: FakeRig) -> None:
     run(go())
     held, plain = (m["data"] for m in sent)
     assert held["ok"] is False and held["held"] == {**PHONE, "expires_in_s": 9.0}
-    assert "EasyScanner on Pixel" in held["error"]
+    assert "a phone app" in held["error"]
     assert plain["ok"] is False and "held" not in plain
 
 
@@ -444,7 +444,7 @@ def test_the_http_command_route_answers_409_when_held(rig: FakeRig) -> None:
     app = FastAPI()
     app.include_router(command_route.router)
     r = TestClient(app).post("/command/laser", json={"enabled": True})
-    assert r.status_code == 409 and "EasyScanner on Pixel" in r.json()["detail"]
+    assert r.status_code == 409 and "a phone app" in r.json()["detail"]
 
 
 def test_take_over_is_a_forced_claim_and_release_gives_it_back(rig: FakeRig) -> None:
@@ -543,7 +543,7 @@ def test_a_run_is_refused_while_someone_else_drives(rig: FakeRig) -> None:
         async with esp.run_lease():
             raise AssertionError("the run started")
 
-    with pytest.raises(EspHeld, match="EasyScanner on Pixel"):
+    with pytest.raises(EspHeld, match="a phone app"):
         run(a_run())
     assert rig.holder["owner"] == "phone-7f3a" and not esp.holds_lease
     assert rig.posts("/control/release") == []
@@ -592,7 +592,7 @@ def test_a_run_learns_that_the_rig_was_taken_over(
 
     run(a_run())
     assert lost == ["lost"]
-    assert any("taken over by EasyScanner on Pixel" in m["msg"] for m in logged)
+    assert any("taken over by a phone app" in m["msg"] for m in logged)
     assert rig.holder["owner"] == "phone-7f3a"       # and it was not taken back
     assert rig.bodies("/control/release") == []      # nothing of ours to release
 
@@ -841,7 +841,7 @@ def test_a_failed_scan_still_releases(rig: FakeRig, scan: dict[str, Any]) -> Non
 
 def test_a_scan_is_refused_while_the_phone_drives(rig: FakeRig, scan: dict[str, Any]) -> None:
     rig.hold(PHONE)
-    with pytest.raises(EspHeld, match="EasyScanner on Pixel"):
+    with pytest.raises(EspHeld, match="a phone app"):
         run(commands.dispatch("start_scan", {}))
     # Refused before anything was opened or moved.
     assert scan["opened"] == 0 and model.scan_running is False
