@@ -107,6 +107,7 @@ docker run --rm -p 8000:8000 \
   scans/
     <scan_id>/
       manifest.json           # the scan document
+      camera_seat.jpg         # the photograph of the tiles the scan starts with
       .scanlab.json           # only with ORBITER_SCANLAB_URL: whether the scan is in ScanLab yet
       sfm_priors.json         # written by POST /sfm_priors
       sweep/                  # a scan with sweeps (motion_plan.discrete.sweep): the
@@ -249,6 +250,38 @@ starts, with an error in the log: without it every pose would be wrong.
 AZ harmonics are solved only with `ORBITER_AZ_HARMONIC_ENABLED` on (the
 default) — otherwise the scan loop would not apply what was fitted — and
 kept only when the held-out photographs say they help.
+
+**Each scan measures how the camera sits.** Between two scans the phone and the
+head settle by a millimetre or a few, and the rest of the machine comes back.
+So a scan on a calibrated rig starts with one photograph of the tiles, at
+azimuth 15° and the middle of the plan's elevations (25° to 55°), approached
+from the side the calibration approaches from and, unless a light was left on by
+hand, under the same neutral light (`scan_task._seat_camera`,
+`camera_seat.py`). From there the arm goes under the first ring, as far as its
+travel allows, so that it comes to that one from below too. The camera located from the photograph gives
+the mount the scan's poses, live cloud and SfM export are computed with, in
+place of `calib_extrinsic`. The stored calibration does not change, and the next
+scan measures its own. On 39 scans recorded before this step existed it would
+have taken the error of the poses from 2.6 mm to 0.6 mm (medians;
+`native/docs/MARKERMAP.md`, section 9).
+
+The manifest's `camera_seat` says what was found: `mount` (`{rvec, t}`, or
+`null` with the `reason` why the calibration's stayed), `calibration` (the
+`when` of the one it completes; under any other it is not used), `moved_mm`,
+`moved_deg`, `az_deg`, `el_deg`, `tiles`, `rms_px`, `sigma_mm`, `sigma_deg`, and
+where they apply a `warning` and `moved_tile`. What the photograph can lead to:
+
+| The photograph | The scan |
+|---|---|
+| none taken, no tiles in it, or too few to trust | goes on with the calibration's mount and a warning in the log panel |
+| one of four or more tiles does not fit the calibration's map (0.1° and more) and the others do | goes on with the mount the others give; the warning names the tile |
+| more of them do not fit, and the camera is near where it should be | goes on with the calibration's mount and a warning |
+| the camera farther off than the solver's gate allows a prediction (1.5° or 2.5 % of its distance) | goes on with the mount found, and says to calibrate soon |
+| more than twice that, by four or more tiles, whether they fit the map or not | is refused before its first stop: the calibration is not this rig's any more (another arm, or tiles laid anew) |
+| more than twice that, by two or three tiles | goes on with the calibration's mount and a warning: one moved tile would look the same |
+
+A shot taken by hand after a scan joins that scan and is posed with its mount;
+in a session of manual shots the calibration's mount is used.
 
 The tiles are a setting, `model.landmark_groups` (`set_landmark_groups`;
 Machine config → Step 3): dictionary, id range, tile layout, sizes as

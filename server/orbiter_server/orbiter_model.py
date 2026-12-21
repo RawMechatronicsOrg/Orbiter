@@ -437,6 +437,9 @@ class ModelState:
     # Points the scan loop skipped after exhausting retries — JSON-able
     # dicts persisted as manifest `failed_points` (see scan_task).
     scan_failed_points: list[dict[str, Any]] = field(default_factory=list)
+    # Where the camera sits for the active scan, from its photograph of the
+    # tiles (camera_seat.py) — the manifest's `camera_seat`; None without one.
+    scan_camera_seat: dict[str, Any] | None = None
     # Captures of the active/just-finished scan — JSON-able Capture dicts
     # (pose + thumbnail URLs). Rendered as frustums by the scene builder.
     captures: list[dict[str, Any]] = field(default_factory=list)
@@ -504,9 +507,6 @@ class ModelState:
         for key, value in data.items():
             if key in PERSISTED_FIELDS:
                 setattr(state, key, value)
-        for key, value in state._derived(set(_DERIVED_FROM)).items():
-            setattr(state, key, value)
-        return state
         try:
             arm_correction_table(state.arm_correction)
         except ValueError as exc:
@@ -518,6 +518,9 @@ class ModelState:
                       report.get("run_dir", "its folder is not recorded"))
             for key, value in state._uncalibrated().items():
                 setattr(state, key, value)
+        for key, value in state._derived(set(_DERIVED_FROM)).items():
+            setattr(state, key, value)
+        return state
 
     # ── geometry calibration ───────────────────────────────────────────────
 
@@ -592,13 +595,13 @@ class ModelState:
         defaults: the rig is then drawn from the CAD model alone. Camera
         intrinsics are left alone — they belong to the camera, not to the
         mechanics."""
-        defaults = {f.name: f for f in fields(self)}
-
-        def default(name: str) -> Any:
         self.update(**self._uncalibrated())
 
     def _uncalibrated(self) -> dict[str, Any]:
         """The calibration's fields at their defaults."""
+        defaults = {f.name: f for f in fields(self)}
+
+        def default(name: str) -> Any:
             f = defaults[name]
             return f.default_factory() if f.default_factory is not MISSING else f.default
 

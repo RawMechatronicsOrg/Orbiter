@@ -115,6 +115,19 @@ class ArmCorrection:
                    shift_mm=tuple(map(tuple, rows[:, 3:].tolist())))
 
 
+def scan_extrinsic(calib_extrinsic: dict | None, calib_report: dict | None,
+                   seat: dict | None) -> dict | None:
+    """The camera mount the poses of ONE scan are computed with, as a dict
+    (`calib_extrinsic`'s form): the one the scan's own photograph of the tiles
+    gave (`seat`, the manifest's `camera_seat`), or the calibration's when
+    there is none. A seat completes the calibration it was measured under and
+    no other, so under any other the calibration's own mount stands."""
+    if not calib_extrinsic or not seat or not seat.get("mount"):
+        return calib_extrinsic
+    report = calib_report if isinstance(calib_report, dict) else {}
+    return seat["mount"] if seat.get("calibration") == report.get("when") else calib_extrinsic
+
+
 class RigGraph:
     """Thin query wrapper around a `TransformManager`. Every accessor takes a
     frame name (see the `FRAME_*` constants) and an optional reference frame."""

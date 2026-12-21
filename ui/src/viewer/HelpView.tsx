@@ -262,7 +262,10 @@ export function HelpView() {
             against it. Lock it once per setup in the full camera view:{' '}
             <Tag>Lock (meter)</Tag> meters the scene once and freezes it,{' '}
             <Tag>Re-lock saved</Tag> brings back the profile saved on the phone. A
-            scan does not start on an unlocked phone. During a scan the rig moves
+            scan does not start on an unlocked phone. On a calibrated rig the
+            first photo of a scan is of the platform&apos;s tiles: it measures how
+            the phone sits on the arm today, and the scan&apos;s poses use that. Keep
+            at least four of the tiles in view beside the object. During a scan the rig moves
             on as soon as a frame is exposed; the photo is pulled off the phone in
             the background.
           </p>

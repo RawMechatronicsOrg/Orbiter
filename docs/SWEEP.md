@@ -425,7 +425,9 @@ laser, or no light of `sweep.light`.
    node that will not film refuses the scan here, with its reason, at no
    cost. The node starts polling the rig's `GET /poses` and keeps doing so
    until the recording is closed, so the clock fit sees the whole scan.
-2. Lights off, laser off, as for any plan that lights its own photographs.
+2. Lights off, laser off, as for any plan that lights its own photographs. Then,
+   on a calibrated rig, one photograph of the platform's tiles between the
+   rings, as every scan starts (`server/README.md`, "Geometry calibration").
 3. For each stop of the path, in path order:
    - Arrive. From the stop the rig stands on (the previous one on the same
      ring, or the previous ring's last stop): a sweep (below). The first stop

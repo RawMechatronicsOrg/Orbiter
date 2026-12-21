@@ -18,6 +18,10 @@ CameraStreamer capture node `_take` returns once the frame is exposed and
 `_store` pulls the JPEG off the phone, so the transfer overlaps the next move;
 with IP Webcam `_take` already includes the transfer.
 
+On a calibrated rig the scan starts with one photograph of the platform's
+tiles, which says how the camera sits on the arm today; the scan's poses are
+computed with that mount (`_seat_camera`, camera_seat.py).
+
 A plan with `sweep` is a scan with sweeps (docs/SWEEP.md, "Scan with
 sweeps"): the stops are as above, and every move from one stop to the next is
 a laser sweep the capture node films (`_Film`); the node's files come into
@@ -35,7 +39,7 @@ import os
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
@@ -46,7 +50,7 @@ from camera_adapter import get_preset
 from config import settings
 from drive import AXES
 from geom.pose import GeomParams, camera_pose_at
-from geom.rig import ArmCorrection, MountTransform
+from geom.rig import ArmCorrection, MountTransform, scan_extrinsic
 from geom.scan_path import plan_scan_path
 from geom.transforms import (
     quat_mul,
@@ -72,6 +76,7 @@ from models import (
 )
 import calibration
 import camera_io
+import camera_seat
 from live_cloud import cloud
 from orbiter_model import model
 from scanlab_upload import uploads as scanlab
@@ -135,12 +140,18 @@ async def _with_retries(op_name: str, fn: Callable[[], Awaitable[_T]]) -> _T:
     raise AssertionError("unreachable")
 
 
+def _scan_extrinsic() -> dict[str, Any] | None:
+    """The camera's mount for the active scan's poses."""
+    return scan_extrinsic(model.calib_extrinsic, model.calib_report, model.scan_camera_seat)
+
+
 def _geom_params() -> GeomParams:
     # Calibrated mount X + rocker when available — capture poses (and the
     # SfM priors built from them) must come from the same calibrated chain
-    # the solver verified, not the manual fallback model.
+    # the solver verified, not the manual fallback model. The mount is the
+    # scan's own where its photograph of the tiles gave one.
     return GeomParams(
-        extrinsic=MountTransform.from_dict(getattr(model, "calib_extrinsic", None)),
+        extrinsic=MountTransform.from_dict(_scan_extrinsic()),
         # 0 = not set: the CAD arm's reach, as the scene draws it.
         arm_radius=max(effective_arm_radius(model), 1.0),
         camera_offset=model.camera_offset_mm,
@@ -378,6 +389,8 @@ def _begin_live_cloud(actions: list[str]) -> None:
         _ui_log("W", "live cloud: the rig is not calibrated on its tiles — no cloud for this scan")
         return
     try:
+        if model.scan_camera_seat:
+            rig = replace(rig, calib_extrinsic=_scan_extrinsic())
         cloud.begin(rig, model.calib_map, tuple(model.calib_image_size), _ui_log)
     except Exception as exc:  # noqa: BLE001 — see the docstring
         log.exception("live cloud setup failed")
@@ -482,6 +495,8 @@ def _build_manifest() -> Manifest:
     }
     if model.scan_notes_edited:
         update["notes"] = model.scan_notes
+    if model.scan_camera_seat is not None:
+        update["camera_seat"] = model.scan_camera_seat
     record = _sweep_record
     if record is not None and record[0] == model.current_scan_id:
         update["sweep"] = record[1]
@@ -581,6 +596,7 @@ async def new_active_scan(machine_captured: bool = False) -> dict[str, Any]:
         scan_notes="",
         scan_notes_edited=False,
         scan_failed_points=[],
+        scan_camera_seat=None,
         scan_progress=0,
         scan_total=total,
         scan_dirty=False,
@@ -1393,6 +1409,101 @@ class _Film:
                      "may still be filming")
 
 
+# ── how the camera sits today (camera_seat.py) ──────────────────────────────
+
+
+async def _seat_camera(scan_id: str, path: list[ScanPathPoint]) -> None:
+    """Photograph the platform's tiles and take the camera's mount for this
+    scan from them (`model.scan_camera_seat`, the manifest's `camera_seat`).
+
+    Only on a rig calibrated on its tiles. Whatever goes wrong with the
+    photograph leaves the calibration's mount and the scan goes on, saying so;
+    one that shows another rig than the calibration's ends the scan here,
+    before its first point (`camera_seat.RigChanged`). A scan stopped on the
+    way moves and lights nothing more."""
+    rig = calibration.rig_model()
+    if rig is None or not model.calib_map or _abort.is_set():
+        return
+    _ui_log("I", "camera seat: photographing the platform's tiles before the first stop")
+    stop = calibration.Stop(camera_seat.AZ_DEG,
+                            camera_seat.elevation([p.el_deg for p in path]), approach=True)
+    changed: camera_seat.RigChanged | None = None
+    photo: bytes | None = None
+    try:
+        for az, el in calibration.way_to(stop):
+            await _with_retries("move to the photograph of the tiles",
+                                lambda az=az, el=el: esp_move(az, el))
+            if _abort.is_set():
+                return
+        await asyncio.sleep(settings.scan_move_settle_s)
+        if _abort.is_set():
+            return
+        if await camera_io.is_capture_node():     # tries a photograph again by itself
+            seen = await _look_at_tiles(rig)
+        else:
+            seen = await _with_retries("photograph of the tiles", lambda: _look_at_tiles(rig))
+        photo = seen.photo
+        seat = await asyncio.to_thread(camera_seat.judge, rig, seen)
+    except camera_seat.RigChanged as exc:
+        seat, changed = exc.record, exc
+    except Exception as exc:  # noqa: BLE001 — the scan does without
+        if _abort.is_set():
+            return
+        log.warning("camera seat: no mount from the tiles", exc_info=True)
+        seat = camera_seat.no_seat(str(exc) or type(exc).__name__)
+    model.update(scan_camera_seat=seat)
+    await _persist_capture_now()
+    if photo is not None:
+        try:
+            await asyncio.to_thread(
+                (settings.scans_dir / scan_id / camera_seat.PHOTO_NAME).write_bytes, photo)
+        except OSError as exc:
+            _ui_log("W", f"camera seat: its photograph was not saved: {exc}")
+    if changed is not None:
+        raise RuntimeError(f"{changed} — calibrate again, or Reset calibration in Machine "
+                           "config, before scanning") from changed
+    if seat["mount"] is None:
+        _ui_log("W", f"camera seat: {seat['reason']} — the scan's poses use the "
+                     "calibration's mount")
+    elif seat.get("warning"):
+        _ui_log("W", f"camera seat: {seat['warning']}")
+    else:
+        _ui_log("I", f"camera seat: {seat['moved_mm']:.2f} mm and {seat['moved_deg']:.2f}° from "
+                     f"the calibration's, from {seat['tiles']} tiles — taken up for this scan")
+    if _abort.is_set():
+        return
+    # The photograph was taken above the first ring. Go under it, so that the
+    # arm comes to it from below, as it does to the rings after it in a plan
+    # that goes up and did in the calibration: play leaves it a little elsewhere
+    # from the other side. (As far under as the travel allows, and in elevation
+    # only: short of the first azimuth lies the encoder's seam.)
+    _az, under = calibration.way_to(
+        calibration.Stop(path[0].az_deg, path[0].el_deg, approach=True))[0]
+    try:
+        await esp_move(path[0].az_deg, under)
+    except Exception as exc:  # noqa: BLE001 — the move to the stop itself tries again
+        _ui_log("W", f"the move under the first ring failed: {exc}")
+
+
+async def _look_at_tiles(rig: Any) -> calibration.Look:
+    """The photograph of the tiles where the rig stands: under the neutral
+    light, as the calibration took its own, unless a light is on already. (A
+    laser left on by hand stays on: its line hides nothing of a tile.)"""
+    from esp_proxy import esp
+
+    lights = model.rig_features.get("lights") or []
+    switch = "neutral" in lights and model.light in (None, "off")
+    try:
+        if switch:
+            await esp.light("neutral")
+            await asyncio.sleep(settings.scan_light_settle_s)
+        return await calibration.look(rig)
+    finally:
+        if switch:
+            # Shielded: this also runs when the scan task itself is cancelled.
+            await asyncio.shield(_rig_outputs_off(light=True, laser=False))
+
+
 async def _run_discrete(scan_id: str, plan: DiscretePlan, film: _Film | None = None) -> None:
     """Discrete loop: ring-grid points × per-point actions.
 
@@ -1426,6 +1537,7 @@ async def _run_discrete(scan_id: str, plan: DiscretePlan, film: _Film | None = N
                 film = await _Film.open(plan.sweep)
             # One big transfer at a time: the sweep files queue with the photos.
             film.begin(scan_id, stores._transfer)
+        await _seat_camera(scan_id, path)
         _begin_live_cloud(actions)
         await _sweep(scan_id, path, actions, stores, film)
     finally:

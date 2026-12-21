@@ -42,6 +42,7 @@ from scipy.spatial.transform import Rotation
 import storage
 from config import settings
 from geom.pose import ArmCorrection, GeomParams, MountTransform, turntable_split_at
+from geom.rig import scan_extrinsic
 from models import Capture, Manifest
 
 
@@ -326,12 +327,14 @@ def _world_to_camera_quat_t(
     return (qw, qx, qy, qz), (float(t_w2c[0]), float(t_w2c[1]), float(t_w2c[2]))
 
 
-def _geom_params_from_state(state: dict) -> GeomParams:
+def _geom_params_from_state(state: dict, seat: dict | None = None) -> GeomParams:
     """The pose chain the scan loop builds (`scan_task._geom_params`), read
-    from the persisted state instead of the live model."""
+    from the persisted state instead of the live model. `seat` is the scan's
+    own camera mount, its manifest's `camera_seat`."""
     harm = state.get("az_encoder_correction")
     return GeomParams(
-        extrinsic=MountTransform.from_dict(state.get("calib_extrinsic")),
+        extrinsic=MountTransform.from_dict(scan_extrinsic(
+            state.get("calib_extrinsic"), state.get("calib_report"), seat)),
         arm_radius=max(float(state.get("arm_radius_mm") or 0.0), 1.0),
         camera_offset=float(state.get("camera_offset_mm") or 0.0),
         camera_tilt=0.0,
@@ -491,7 +494,8 @@ def build_sfm_priors(scan_id: str, light: str | None = None) -> dict:
         payload["selection"] = {
             "light": light, "images": len(images), "of": len(manifest.captures)}
     if stored:
-        rig, per_image = build_rig(stored, _geom_params_from_state(_load_calibration_state()))
+        rig, per_image = build_rig(stored, _geom_params_from_state(
+            _load_calibration_state(), manifest.camera_seat))
         for img, extra in zip(images, per_image):
             img.update(extra)
         payload["rig"] = rig

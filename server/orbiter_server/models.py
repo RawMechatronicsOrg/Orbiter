@@ -174,6 +174,12 @@ class Manifest(BaseModel):
     # capture node's `camera` block, the spin direction, one entry per sweep
     # (`segments`) and the node's files fetched into `sweep/`. None otherwise.
     sweep: dict[str, Any] | None = None
+    # Where the camera sat for this scan, from the photograph of the tiles it
+    # starts with (`camera_seat.py`): `mount`, the camera mount its poses are
+    # computed with in place of the calibration's, or null and the `reason`
+    # why the calibration's stayed; `calibration`, the one it completes; what
+    # the photograph showed. None for a scan without one.
+    camera_seat: dict[str, Any] | None = None
     notes: str = ""
     tags: list[str] = Field(default_factory=list)
     archived: bool = False
