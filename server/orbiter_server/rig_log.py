@@ -1,0 +1,329 @@
+"""The rig's machine samples, logged by the server while a capture node
+records (docs/SWEEP.md, "Capture node: recording").
+
+A sweep needs, for every film frame, where the machine was when it was
+exposed: the rig's encoder samples on the ESP clock (`GET /poses`), and the
+exchanges that map the phone's camera clock onto the ESP clock. Today's
+capture nodes poll `GET /poses` themselves and write both into
+`rig_NNNN.jsonl`. A node of the `easyscanner.hosted` protocol only makes the
+exchanges, against the clock URL it is given, and writes them into
+`clock_NNNN.jsonl`; the samples are the server's to log.
+
+`RigLog` is that log: a thread of its own (not the event loop, which has
+been saturated before and would then let the firmware's ring of ~5 s run
+over) polls `GET /poses?after=…` for as long as the recording is open and
+writes what it gets into the scan's `sweep/` folder, one epoch per rig boot.
+With a node that writes its own rig log the server's is kept beside it as
+`rig_server_0001.jsonl`, for comparison. `merge` joins the server's samples
+with a node's clock exchanges into `rig_NNNN.jsonl` in the layout
+`native/orbiter_native/sweep.py` reads, so processing does not change.
+
+The server's log (`rig_server_0001.jsonl`), one JSON object per line:
+
+    {"k":"epoch","boot":2864434397,"hz":200,"t2_us":123456789012}
+    {"k":"s","seq":19300,"t_us":123456476210,"az":182.371,"el":35.004,"az_steps":1203345,"el_steps":-40211,"f":9}
+    {"k":"ev","t_us":123450001234,"what":"laser","v":1}
+    {"k":"gap","after":18000,"first":18340}
+
+`epoch` opens the samples of one rig boot (`boot` as the rig says it, null
+from a rig that does not); `s`, `ev` and `gap` are the lines of SWEEP.md's
+`rig_NNNN.jsonl`. It has no `x` lines: the server's own exchanges with the rig
+are on the server's clock, which no frame is stamped on.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+log = logging.getLogger("orbiter.rig_log")
+
+#: The server's own log of the rig, in the scan's `sweep/` folder.
+SERVER_LOG = "rig_server_0001.jsonl"
+_SPOOL = f".{SERVER_LOG}.part"
+#: How often the rig is asked for new samples. Its ring holds ~5 s (1024 at
+#: 200 Hz) and a page 256 samples (1.3 s at 200 Hz): a full page is followed
+#: by the next at once, so a poll a quarter of a second late loses nothing.
+POLL_EVERY_S = 0.25
+PAGE = 256
+_TIMEOUT_S = 2.0
+#: Pages read after the stop, to take the samples of the recording's last
+#: moments: enough for a full ring.
+_DRAIN_PAGES = 8
+
+
+def open_client(base_url: str) -> httpx.Client:
+    """The HTTP client the poller talks to the rig with (tests replace it)."""
+    return httpx.Client(base_url=base_url, timeout=_TIMEOUT_S)
+
+
+def _line(record: dict[str, Any]) -> str:
+    return json.dumps(record, separators=(",", ":")) + "\n"
+
+
+class RigLog:
+    """Polls the rig at ``base_url`` for its machine samples on a thread of
+    its own, from `start` to `stop`, into ``folder``/`SERVER_LOG` (written as
+    a dot-file and given its name at the stop; no file when no sample came)."""
+
+    def __init__(self, base_url: str, folder: Path, every_s: float = POLL_EVERY_S) -> None:
+        self.base_url = base_url
+        self.folder = folder
+        self.every_s = every_s
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        # The epoch being logged: its boot, the last sequence number and t2
+        # taken, the events written (the rig repeats its last 32 every reply).
+        self._epoch_open = False
+        self._boot: Any = None
+        self._after: int | None = None
+        self._last_t2: int | None = None
+        self._events: set[tuple[Any, ...]] = set()
+        # Figures, for the manifest (written by the thread, read by anyone).
+        self.polls = 0
+        self.failed = 0
+        self.samples = 0
+        self.events = 0
+        self.gaps = 0
+        self.epochs = 0
+        self.last_error: str | None = None
+        self.file: str | None = None
+
+    def start(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self._thread = threading.Thread(target=self._run, name="orbiter.rig_log", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout_s: float = 15.0) -> dict[str, Any]:
+        """Take the last samples, give the file its name, and return the
+        figures. Blocks for up to ``timeout_s``: call it off the event loop."""
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout_s)
+            if thread.is_alive():
+                log.warning("the rig log did not stop within %.0f s: its samples stay in %s",
+                            timeout_s, self.folder / _SPOOL)
+        return self.figures()
+
+    def figures(self) -> dict[str, Any]:
+        return {"file": self.file, "address": self.base_url, "polls": self.polls,
+                "failed": self.failed, "samples": self.samples, "events": self.events,
+                "gaps": self.gaps, "epochs": self.epochs, "last_error": self.last_error}
+
+    # ── the thread ──
+
+    def _run(self) -> None:
+        spool = self.folder / _SPOOL
+        try:
+            with open_client(self.base_url) as client, open(spool, "w", encoding="utf-8") as out:
+                while not self._stop.is_set():
+                    if not self._poll(client, out):
+                        self._stop.wait(self.every_s)
+                for _ in range(_DRAIN_PAGES):
+                    if not self._poll(client, out):
+                        break
+        except Exception as exc:  # noqa: BLE001 — the scan goes on without it
+            self.last_error = f"{type(exc).__name__}: {exc}"[:300]
+            log.exception("the rig log stopped")
+        self._finish(spool)
+
+    def _finish(self, spool: Path) -> None:
+        try:
+            if self.samples:
+                os.replace(spool, self.folder / SERVER_LOG)
+                self.file = SERVER_LOG
+            else:
+                spool.unlink(missing_ok=True)
+        except OSError as exc:
+            self.last_error = f"the log could not be given its name: {exc}"[:300]
+            log.warning("rig log %s: %s", spool, exc)
+
+    def _fail(self, why: str) -> None:
+        self.failed += 1
+        if why != self.last_error:
+            log.warning("rig log: GET %s/poses: %s", self.base_url, why)
+        self.last_error = why[:300]
+
+    def _poll(self, client: httpx.Client, out: Any) -> bool:
+        """One page. True when the rig holds more than it gave (ask again
+        at once)."""
+        params: dict[str, int] = {"max": PAGE}
+        if self._after is not None:
+            params["after"] = self._after
+        try:
+            resp = client.get("/poses", params=params)
+        except httpx.HTTPError as exc:
+            self._fail(f"{type(exc).__name__}: {exc}")
+            return False
+        self.polls += 1
+        if resp.status_code != 200:
+            self._fail(f"HTTP {resp.status_code}")
+            return False
+        try:
+            reply = resp.json()
+        except ValueError:
+            reply = None
+        if not isinstance(reply, dict):
+            self._fail("not a JSON object")
+            return False
+        boot, t2 = reply.get("boot"), _int(reply.get("t2_us"))
+        first, last = _int(reply.get("first")), _int(reply.get("last"))
+        if self._epoch_open and self._new_clock(boot, t2, last):
+            # Another clock: what this page holds was cut at an `after` of the
+            # old one. Start the new epoch and ask again from its oldest.
+            self._epoch_open, self._after = False, None
+            return True
+        if not self._epoch_open:
+            self._open_epoch(out, boot, reply.get("hz"), t2)
+        elif first is not None and self._after is not None and first > self._after + 1:
+            out.write(_line({"k": "gap", "after": self._after, "first": first}))
+            self.gaps += 1
+        if t2 is not None:
+            self._last_t2 = t2
+        for s in reply.get("s") or []:
+            if not (isinstance(s, list) and len(s) >= 7 and isinstance(s[0], int)):
+                continue
+            if self._after is not None and s[0] <= self._after:
+                continue
+            out.write(_line({"k": "s", "seq": s[0], "t_us": s[1], "az": s[2], "el": s[3],
+                             "az_steps": s[4], "el_steps": s[5], "f": s[6]}))
+            self._after = s[0]
+            self.samples += 1
+        for ev in reply.get("ev") or []:
+            if not (isinstance(ev, list) and len(ev) >= 3):
+                continue
+            key = (ev[0], ev[1], ev[2])
+            if key in self._events:
+                continue
+            self._events.add(key)
+            out.write(_line({"k": "ev", "t_us": ev[0], "what": ev[1], "v": ev[2]}))
+            self.events += 1
+        out.flush()
+        return last is not None and self._after is not None and last > self._after
+
+    def _new_clock(self, boot: Any, t2: int | None, last: int | None) -> bool:
+        """Whether the rig restarted since the last page: another `boot`,
+        or (from a rig that gives none) its time or sequence going back."""
+        if boot is not None or self._boot is not None:
+            return boot != self._boot
+        return ((t2 is not None and self._last_t2 is not None and t2 < self._last_t2)
+                or (last is not None and self._after is not None and last < self._after))
+
+    def _open_epoch(self, out: Any, boot: Any, hz: Any, t2: int | None) -> None:
+        out.write(_line({"k": "epoch", "boot": boot, "hz": hz, "t2_us": t2}))
+        self._epoch_open, self._boot = True, boot
+        self._after, self._last_t2 = None, None
+        self._events.clear()
+        self.epochs += 1
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+# ── the node's exchanges and the server's samples, as sweep.py reads them ────
+
+#: A rig log segment as sweep.py finds it (a node's, or `merge`'s).
+_RIG_FILE = re.compile(r"rig_[0-9]{4,6}\.jsonl")
+
+
+def _read_lines(path: Path) -> Iterable[dict[str, Any]]:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                log.warning("%s: a line that is not JSON, skipped", path.name)
+                continue
+            if isinstance(record, dict):
+                yield record
+
+
+def _epochs(server_log: Path | None) -> list[tuple[Any, list[dict[str, Any]]]]:
+    """The server's log as (boot, its s / ev / gap lines), in order."""
+    out: list[tuple[Any, list[dict[str, Any]]]] = []
+    if server_log is None or not server_log.is_file():
+        return out
+    for record in _read_lines(server_log):
+        if record.get("k") == "epoch":
+            out.append((record.get("boot"), []))
+        elif out and record.get("k") in ("s", "ev", "gap"):
+            out[-1][1].append(record)
+    return out
+
+
+def _esp_time(records: list[dict[str, Any]]) -> list[float]:
+    """Each record's place on the ESP clock: an exchange's `t2_us`, a
+    sample's or an event's `t_us`, a gap's the next sample's."""
+    keys: list[float] = []
+    following = float("inf")
+    for record in reversed(records):
+        k = record.get("k")
+        if k == "x":
+            keys.append(float(record["t2_us"]))
+        elif k in ("s", "ev"):
+            keys.append(float(record["t_us"]))
+            if k == "s":
+                following = float(record["t_us"])
+        else:
+            keys.append(following)
+    return keys[::-1]
+
+
+def merge(folder: Path, clock_files: list[str], server_log: str | None) -> dict[str, Any]:
+    """Write ``folder``/`rig_NNNN.jsonl`, one file per rig boot, from the
+    node's clock exchanges (the `x` lines of ``clock_files``, in name order)
+    and the server's samples (``server_log``, `RigLog`'s file): SWEEP.md's
+    layout, which `sweep.py` reads unchanged. An exchange belongs to the boot
+    its `boot` names; within a boot the lines go in ESP-time order; every file
+    after the first starts with a `reboot` line. Exchanges of a boot the
+    server logged no sample of make a file of their own at the end (processing
+    drops an epoch without samples). Nothing is written when `rig_*.jsonl`
+    files are there already (a node that logs the rig itself). Returns what
+    was written."""
+    if any(_RIG_FILE.fullmatch(p.name) for p in folder.iterdir()):
+        return {"files": [], "error": "the folder has rig_NNNN.jsonl files already"}
+    exchanges: dict[Any, list[dict[str, Any]]] = {}
+    count = 0
+    for name in sorted(clock_files):
+        for record in _read_lines(folder / name):
+            if record.get("k") == "x" and _int(record.get("t2_us")) is not None:
+                exchanges.setdefault(record.get("boot"), []).append(record)
+                count += 1
+    epochs = _epochs(folder / server_log if server_log else None)
+    parts: list[tuple[Any, list[dict[str, Any]]]] = []
+    for boot, records in epochs:
+        parts.append((boot, exchanges.pop(boot, []) + records))
+    parts.extend(exchanges.items())
+    written: list[str] = []
+    samples = 0
+    for boot, records in parts:
+        if not records:
+            continue
+        keys = _esp_time(records)
+        ordered = [r for _, _, r in sorted(zip(keys, range(len(records)), records),
+                                           key=lambda t: (t[0], t[1]))]
+        name = f"rig_{len(written) + 1:04d}.jsonl"
+        tmp = folder / f".{name}.part"
+        with open(tmp, "w", encoding="utf-8") as out:
+            if written:
+                out.write(_line({"k": "reboot", "boot": boot}))
+            for record in ordered:
+                out.write(_line(record))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, folder / name)
+        written.append(name)
+        samples += sum(1 for r in records if r.get("k") == "s")
+    return {"files": written, "exchanges": count, "samples": samples,
+            "epochs": len(written), "error": None}

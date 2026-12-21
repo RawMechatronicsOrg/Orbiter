@@ -25,7 +25,9 @@ computed with that mount (`_seat_camera`, camera_seat.py).
 A plan with `sweep` is a scan with sweeps (docs/SWEEP.md, "Scan with
 sweeps"): the stops are as above, and every move from one stop to the next is
 a laser sweep the capture node films (`_Film`); the node's files come into
-the scan's `sweep/` folder while the scan runs (`_SweepFiles`).
+the scan's `sweep/` folder while the scan runs (`_SweepFiles`), and the
+rig's machine samples are logged beside them by the server
+(`rig_log.RigLog`).
 """
 
 from __future__ import annotations
@@ -77,11 +79,12 @@ from models import (
 import calibration
 import camera_io
 import camera_seat
+import rig_log
 from live_cloud import cloud
 from orbiter_model import model
 from scanlab_upload import uploads as scanlab
 from scene_graph import effective_arm_radius
-from session_store import _SWEEP_FILE as SWEEP_FILE
+from session_store import _NODE_FILE as SWEEP_FILE
 
 log = logging.getLogger("orbiter.scan")
 
@@ -853,6 +856,9 @@ _SWEEP_FETCH_EVERY_S = 3.0
 #: passes over what is left once the recording is closed.
 _SWEEP_FETCH_ATTEMPTS = 3
 _SWEEP_FINAL_PASSES = 3
+#: The longest wait for the server's log of the rig to take its last samples
+#: and stop (a third of it while the server shuts down).
+_RIG_LOG_STOP_S = 15.0
 #: Tries of a record stop or close that got no answer, and the pause between
 #: two of them and between two final fetch passes: long enough to ride out a
 #: Wi-Fi drop of a second or two.
@@ -1127,6 +1133,12 @@ class _Film:
         self._spinning = False
         self.scan_id: str | None = None
         self.files: _SweepFiles | None = None
+        #: The server's log of the rig's machine samples (`rig_log`), from
+        #: `begin` to `end`; None when the rig has no pose log.
+        self.rig_log: rig_log.RigLog | None = None
+        #: What `rig_log.merge` wrote, for a node that leaves the samples to
+        #: the server.
+        self.rig_merge: dict[str, Any] | None = None
         #: Why the node could not be asked for the last files, if it could not.
         self.fetch_error: str | None = None
         self._ended = False
@@ -1164,11 +1176,18 @@ class _Film:
             await camera_io.record_close(self.rec_id)
 
     def begin(self, scan_id: str, transfer: asyncio.Lock) -> None:
-        """The scan runs: its manifest gets the record, its `sweep/` the files."""
+        """The scan runs: its manifest gets the record, its `sweep/` the
+        files and the server's log of the rig's samples (unless the rig says
+        it has no pose log)."""
+        from esp_proxy import esp
+
         self.scan_id = scan_id
-        self.files = _SweepFiles(self.rec_id, settings.scans_dir / scan_id / "sweep",
-                                 transfer, self._files_stored)
+        folder = settings.scans_dir / scan_id / "sweep"
+        self.files = _SweepFiles(self.rec_id, folder, transfer, self._files_stored)
         self.files.start()
+        if esp.has_pose_log() is not False:
+            self.rig_log = rig_log.RigLog(esp.base_url, folder)
+            self.rig_log.start()
         self._publish()
 
     def record(self) -> dict[str, Any]:
@@ -1186,6 +1205,8 @@ class _Film:
             "closed": self.closed,
             "left_on_node": list(self.files.left) if self.files and self._fetched else [],
             "fetch_error": self.fetch_error,
+            "rig_log": self.rig_log.figures() if self.rig_log is not None else None,
+            "rig_merge": self.rig_merge,
         }
 
     def _publish(self) -> None:
@@ -1342,14 +1363,19 @@ class _Film:
 
     async def end(self) -> None:
         """However the scan ends: the table stopped and the recording closed
-        (which stops the film), the background fetching ended. (The light and
-        the laser are switched off after each sweep, and once more by the
-        run's own teardown.) The rest of the files: `fetch_rest`, once the
-        photographs are stored. Idempotent."""
+        (which stops the film), the background fetching ended, the server's
+        log of the rig stopped. (The light and the laser are switched off
+        after each sweep, and once more by the run's own teardown.) The rest
+        of the files: `fetch_rest`, once the photographs are stored.
+        Idempotent."""
         if self._ended:
             return
         self._ended = True
         await asyncio.shield(self._still_and_close())
+        if self.rig_log is not None:
+            # After the close: the samples of the film's last moments too.
+            await asyncio.shield(asyncio.to_thread(
+                self.rig_log.stop, _RIG_LOG_STOP_S / (3 if _shutting_down else 1)))
         if self.files is not None:
             # Shutting down: the file under way is dropped, not waited for.
             await self.files.halt(now=_shutting_down)
@@ -1373,8 +1399,35 @@ class _Film:
             elif self.files.left:
                 _ui_log("E", f"{len(self.files.left)} sweep file(s) of {self.rec_id} did not "
                              "arrive intact — they stay on the capture node")
+            await self._merge_rig_log()
         self._publish()
         await _persist_capture_now()
+
+    async def _merge_rig_log(self) -> None:
+        """A node that logs only its clock exchanges (`clock_NNNN.jsonl`)
+        leaves the rig's samples to the server: the two are joined into
+        `rig_NNNN.jsonl`, the layout processing reads. A node that logs the
+        rig itself (`rig_NNNN.jsonl`) keeps its log as it is, and the
+        server's stays beside it. Never raises."""
+        files = self.files
+        if files is None:
+            return
+        clocks = [n for n in files.stored if n.startswith("clock_")]
+        if not clocks or any(n.startswith("rig_") for n in files.stored):
+            return
+        server_log = self.rig_log.file if self.rig_log is not None else None
+        try:
+            self.rig_merge = await asyncio.to_thread(rig_log.merge, files.folder, clocks,
+                                                     server_log)
+        except Exception as exc:  # noqa: BLE001 — the files stay as fetched
+            log.exception("rig log of %s: merge failed", self.rec_id)
+            self.rig_merge = {"files": [], "error": f"{type(exc).__name__}: {exc}"[:300]}
+        if self.rig_merge.get("error"):
+            _ui_log("E", f"recording {self.rec_id}: the rig's samples and the node's clock "
+                         f"exchanges were not joined: {self.rig_merge['error']}")
+        elif not self.rig_merge.get("samples"):
+            _ui_log("E", f"recording {self.rec_id}: the server logged no sample of the rig — "
+                         "the sweeps have no machine angles")
 
     async def _still_and_close(self) -> None:
         """The spin stopped, then `POST /record/close` — tried

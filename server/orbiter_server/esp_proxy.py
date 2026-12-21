@@ -446,6 +446,12 @@ class EspProxy:
         self._caps = caps if isinstance(caps, dict) else {}
         self._publish_features()
 
+    def has_pose_log(self) -> bool | None:
+        """Whether the rig announces its pose log (`GET /health` →
+        `capabilities.poses`, docs/SWEEP.md); None while its capabilities
+        are not known."""
+        return None if self._caps is None else bool(self._caps.get("poses"))
+
     def _publish_features(self) -> None:
         """`model.rig_features` from the capability list and, for a firmware
         that has an output but no list yet, from the fields /state carries."""
