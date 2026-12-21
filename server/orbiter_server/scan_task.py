@@ -1121,7 +1121,10 @@ class _Film:
         self.lead_deg = (plan.lead_deg if plan.lead_deg is not None
                          else plan.speed_deg_s * _SWEEP_LATENCY_S)
         self.camera: dict[str, Any] | None = None
+        #: The node's figures of its own rig log (today's wire), or of its
+        #: clock exchanges (a hosted node), as it last answered.
         self.rig: dict[str, Any] | None = None
+        self.clock: dict[str, Any] | None = None
         #: The spin direction that turns the azimuth up: found by the first
         #: sweep, kept for the scan.
         self.direction: str | None = None
@@ -1166,6 +1169,7 @@ class _Film:
             raise RuntimeError(f"the capture node will not film the sweeps: {exc}") from exc
         film.camera = answer.get("camera")
         film.rig = answer.get("rig")
+        film.clock = answer.get("clock")
         log.info("recording %s open on the capture node (rig %s, %d step Hz, lead %.2f°)",
                  film.rec_id, _rig_address(), film.step_hz, film.lead_deg)
         return film
@@ -1199,6 +1203,7 @@ class _Film:
             "lead_deg": round(self.lead_deg, 3),
             "camera": self.camera,
             "rig": self.rig,
+            "clock": self.clock,
             "direction": self.direction,
             "segments": [dict(s) for s in self.segments],
             "files": [dict(f) for f in (self.files.stored.values() if self.files else ())],
@@ -1453,6 +1458,7 @@ class _Film:
             # The node's final word: the camera block, the rig log's statistics.
             self.camera = answer.get("camera") or self.camera
             self.rig = answer.get("rig") or self.rig
+            self.clock = answer.get("clock") or self.clock
             self.closed = {k: answer.get(k) for k in (
                 "state", "outcome", "reason", "frames", "chunks", "physical_ids", "error")}
             return

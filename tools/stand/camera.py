@@ -1,5 +1,7 @@
-"""An emulated capture node: the CameraStreamer phone app as the server's
-`camera_io` speaks to it, for a test bench without a phone.
+"""An emulated capture node: the phone app as the server's `camera_io`
+speaks to it, for a test bench without a phone — on today's wire (the
+CameraStreamer app's, the default) or on EasyScanner's hosted protocol
+(`easyscanner.hosted` version 1, the app's docs/HOSTED.md: `wire="hosted"`).
 
 Every photograph is a rendering of the platform's tiles (`markermap.synth`, the
 renderer the calibration tests use) from where a known synthetic machine puts
@@ -9,9 +11,11 @@ scan stores photographs that match its poses.
 
 Served: `GET /status`, `GET /capabilities`, `POST /lock`, `POST /profile`,
 `POST /unlock`, `POST /shots` (returns at "exposed"), `GET /shots`,
-`GET /shots/{id}.jpg` (waits for the file, `X-Shot-SHA256`), `GET /shots/{id}`,
-`DELETE /shots/{id}`, and the `/video` MJPEG preview. Not served: sweep
-recording (`capabilities` lists no `record`, so the server does not ask).
+`GET /shots/{id}.jpg` (waits for the file, `X-Shot-SHA256`; `X-Sha256` on
+the hosted wire), `GET /shots/{id}`, `DELETE /shots/{id}`, and the MJPEG
+preview (`/video`; `/preview` on the hosted wire). Not served: sweep
+recording (`capabilities` lists no `record`, so the server does not ask; the
+hosted wire says why in `record_refusal`) and the tilt.
 """
 
 from __future__ import annotations
@@ -46,6 +50,8 @@ SHOT_ID = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
 KEEP_SHOTS = 300
 #: Brightness with no rig light and no torch: dimmer, still readable.
 DARK = 0.75
+#: The wires the emulator speaks: today's, and EasyScanner's hosted protocol.
+WIRES = ("camerastreamer", "hosted")
 
 
 class Scene:
@@ -76,8 +82,12 @@ class Scene:
 class Node:
     """The phone: a camera profile, its lock, and the shots it holds."""
 
-    def __init__(self, rig: Rig, scene: Scene, locked: bool = True) -> None:
+    def __init__(self, rig: Rig, scene: Scene, locked: bool = True,
+                 wire: str = "camerastreamer") -> None:
+        if wire not in WIRES:
+            raise ValueError(f"wire must be one of {WIRES}, not {wire!r}")
         self.rig, self.scene = rig, scene
+        self.wire = wire
         self.mode = "locked" if locked else "auto"
         self.profile = {"exposure_ns": 8_000_000, "iso": 100, "focus_diopters": 4.2,
                         "wb_mode": "manual", "torch": False}
@@ -94,10 +104,17 @@ class Node:
     def gain(self) -> float:
         return 1.0 if (self.rig.light != "off" or self.profile["torch"]) else DARK
 
+    @property
+    def hosted(self) -> bool:
+        return self.wire == "hosted"
+
     def status(self) -> dict[str, Any]:
         states = [r["state"] for r in self.shots.values()]
+        identity = ({"app": "easyscanner", "protocol": "easyscanner.hosted",
+                     "protocol_version": 1, "app_version": "emulator"} if self.hosted
+                    else {"app": "camerastreamer", "version": "emulator"})
         return {
-            "app": "camerastreamer", "version": "emulator", "state": "ready", "mode": self.mode,
+            **identity, "state": "ready", "mode": self.mode,
             "settled": self.control_op is None, "settle_issues": [],
             "control_op": self.control_op, "last_error": None, "camera_id": "0",
             "still_size": list(SIZE), "profile_fingerprint": self.fingerprint(),
@@ -110,6 +127,13 @@ class Node:
         }
 
     def capabilities(self) -> dict[str, Any]:
+        if self.hosted:
+            preview = [round(SIZE[0] * PREVIEW_SCALE), round(SIZE[1] * PREVIEW_SCALE)]
+            return {"camera_id": "0", "lens_facing": "back", "lens": "main",
+                    "sensor_orientation": SENSOR_ORIENTATION, "manual_sensor": True,
+                    "still_size": list(SIZE), "still_sizes": [list(SIZE)],
+                    "preview_size": preview, "intrinsics": None, "record": None,
+                    "record_refusal": "the stand emulator does not record"}
         return {"app": "camerastreamer", "camera_id": "0", "vendor": "emulator",
                 "sensor_orientation": SENSOR_ORIENTATION, "still_size": list(SIZE),
                 "facing": "back"}
@@ -241,8 +265,8 @@ def create_app(node: Node) -> FastAPI:
         if jpeg is None:
             return error(409 if record.get("state") == "failed" else 503,
                          record.get("error") or "not stored yet")
-        return Response(jpeg, media_type="image/jpeg",
-                        headers={"X-Shot-SHA256": record["sha256"]})
+        header = "X-Sha256" if node.hosted else "X-Shot-SHA256"
+        return Response(jpeg, media_type="image/jpeg", headers={header: record["sha256"]})
 
     @app.delete("/shots/{shot_id}")
     async def shot_delete(shot_id: str) -> Any:
@@ -253,7 +277,11 @@ def create_app(node: Node) -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/video")
-    async def video() -> StreamingResponse:
+    @app.get("/preview")
+    async def video(req: Request) -> Any:
+        if req.url.path != ("/preview" if node.hosted else "/video"):
+            return error(404, "no such route")
+
         async def frames() -> AsyncIterator[bytes]:
             period = 1.0 / PREVIEW_FPS
             last_key, jpeg = None, b""

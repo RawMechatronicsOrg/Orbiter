@@ -90,9 +90,12 @@ _SWEEP_NUMBER = r"(?:[0-9]{4}|[1-9][0-9]{4,5})"
 _SWEEP_FILE = re.compile(
     rf"video_{_SWEEP_NUMBER}\.(?:mp4|json)|rig_{_SWEEP_NUMBER}\.jsonl|run\.json")
 #: The files a capture node's recording may list (docs/SWEEP.md, "Capture
-#: node: recording"): those of a sweep, and the clock log of a node that
-#: leaves the rig's samples to the server (`clock_0001.jsonl`).
-_NODE_FILE = re.compile(rf"{_SWEEP_FILE.pattern}|clock_{_SWEEP_NUMBER}\.jsonl")
+#: node: recording"): those of a sweep, the clock log of a node that leaves
+#: the rig's samples to the server (`clock_0001.jsonl`), and the inertial
+#: samples a node records when asked (`imu_0001.bin`) — every one is fetched
+#: and freed on the node, none left behind.
+_NODE_FILE = re.compile(
+    rf"{_SWEEP_FILE.pattern}|clock_{_SWEEP_NUMBER}\.jsonl|imu_{_SWEEP_NUMBER}\.bin")
 #: Names Windows resolves to a device instead of a directory.
 _RESERVED = frozenset(
     ["CON", "PRN", "AUX", "NUL"]

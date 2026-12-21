@@ -11,8 +11,18 @@ verification and frees the phone's copy. The contract is the app's
 docs/CAPTURE_API.md. A node that lists `record` in its capabilities also
 films a scan's sweeps (`record_*`, docs/SWEEP.md "Capture node: recording").
 Everything that depends on the wire a node speaks — routes, header and key
-names — is in its adapter class (`CameraStreamerNode`); the functions here
-keep their names and ask `_node` for the adapter of the phone on `camera_url`.
+names — is in its adapter class; the functions here keep their names and ask
+`_node` for the adapter of the phone on `camera_url`, chosen by its
+`GET /status`:
+
+  * `"app": "camerastreamer"` — today's wire (`CameraStreamerNode`), which
+    EasyScanner's capture service also speaks until its hosted mode;
+  * `"protocol": "easyscanner.hosted"`, `"protocol_version": 1` —
+    EasyScanner's hosted mode (`EasyScannerNode`, the app's docs/HOSTED.md);
+    another version, or `"app": "easyscanner"` with no protocol this server
+    knows, is a capture node that is refused with that reason
+    (`RefusedNode`), never taken for an IP Webcam;
+  * anything else that answers on the port: IP Webcam.
 
 **IP Webcam** (Pavel Khlebovich) — the legacy source, documented endpoints:
 
@@ -655,6 +665,153 @@ class CameraStreamerNode:
 #: said yet what it speaks.
 CAMERASTREAMER = CameraStreamerNode()
 
+#: EasyScanner's hosted mode (its docs/HOSTED.md): `GET /status` names the
+#: protocol and its version; these are the versions this server speaks.
+_HOSTED = "easyscanner.hosted"
+_HOSTED_VERSIONS = frozenset({1})
+#: The clock reference a hosted node is given for a recording: the rig's
+#: pose log with no samples, which answers `t2_us`, `t3_us` and `boot`.
+_CLOCK_PATH = "/poses?max=0"
+
+
+def _hosted_camera(camera: Any) -> Any:
+    """A hosted node's `camera` block in Orbiter's stored layout (today's
+    wire's): the phone's geometry under `intrinsics`, as today's node names
+    it, and the app's own calibration, which today's node does not give,
+    under `app_intrinsics`."""
+    if not isinstance(camera, dict):
+        return camera
+    out = {k: v for k, v in camera.items() if k not in ("geometry", "intrinsics")}
+    out["intrinsics"] = camera.get("geometry")
+    out["app_intrinsics"] = camera.get("intrinsics")
+    return out
+
+
+class EasyScannerNode(CameraStreamerNode):
+    """EasyScanner's hosted mode, protocol `easyscanner.hosted` version 1
+    (the app's docs/HOSTED.md): today's routes and answers with the
+    differences that document's "Changes" table lists, which are what this
+    class holds. Recognised by `GET /status` → `"protocol":
+    "easyscanner.hosted", "protocol_version": 1`.
+
+    The recording is given a clock URL in place of the rig's address — the
+    rig's `GET /poses?max=0` — and the node logs only its clock exchanges
+    (`clock_NNNN.jsonl`); the rig's samples are the server's to log
+    (`rig_log`)."""
+
+    preview_path = "/preview"
+    tilt_path = "/tilt"
+    shot_sha_header = "X-Sha256"
+    file_sha_header = "X-Sha256"
+
+    def summary(self, status: dict[str, Any], caps: dict[str, Any] | None) -> dict[str, Any]:
+        out = super().summary(status, caps)
+        out["version"] = status.get("app_version")
+        out.update(app=status.get("app"), protocol=status.get("protocol"),
+                   protocol_version=status.get("protocol_version"))
+        return out
+
+    def tilt(self, data: dict[str, Any]) -> tuple[Any, Any]:
+        """`GET /tilt`'s blocks as today's entries: the rotation
+        (`q_wxyz`, scalar first, device → world) as ``[t_ns, [x, y, z, w]]``,
+        gravity (m/s², device frame, +9.81 along the axis that points up —
+        the accelerometer's sign) as ``[t_ns, [x, y, z]]``."""
+        rot, grav = data.get("rotation"), data.get("gravity")
+        rot_entry = accel_entry = None
+        if isinstance(rot, dict) and isinstance(rot.get("q_wxyz"), list) \
+                and len(rot["q_wxyz"]) == 4:
+            w, x, y, z = rot["q_wxyz"]
+            rot_entry = [rot.get("t_ns"), [x, y, z, w]]
+        if isinstance(grav, dict) and isinstance(grav.get("xyz"), list):
+            accel_entry = [grav.get("t_ns"), list(grav["xyz"])]
+        return rot_entry, accel_entry
+
+    async def record_refusal(self) -> str | None:
+        """`capabilities.record_refusal`, asked with `record_capabilities`."""
+        why = (await _capabilities(_require_base())).get("record_refusal")
+        return str(why) if why else None
+
+    async def record_open(self, rec_id: str, rig: str, film: dict[str, Any]) -> dict[str, Any]:
+        return await self._record_post(
+            "open", {"rec_id": rec_id, "clock": f"http://{rig}{_CLOCK_PATH}", **film},
+            _RECORD_OPEN_TIMEOUT_S)
+
+    async def _record_post(self, op: str, body: dict[str, Any],
+                           timeout: float) -> dict[str, Any]:
+        answer = await super()._record_post(op, body, timeout)
+        return {**answer, "camera": _hosted_camera(answer.get("camera"))}
+
+    async def record_status(self, rec_id: str) -> dict[str, Any]:
+        answer = await super().record_status(rec_id)
+        return {**answer, "camera": _hosted_camera(answer.get("camera"))}
+
+
+EASYSCANNER = EasyScannerNode()
+
+
+class RefusedNode(EasyScannerNode):
+    """A phone that says it is EasyScanner in a protocol, or a version of
+    it, this server does not speak. It is a capture node — never taken for an
+    IP Webcam — but nothing is asked of it: every operation fails with
+    ``reason``."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    def summary(self, status: dict[str, Any], caps: dict[str, Any] | None) -> dict[str, Any]:
+        out = super().summary(status, None)
+        out.update(state="unsupported", last_error=self.reason)
+        return out
+
+    async def control(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
+        raise CameraError(self.reason)
+
+    async def trigger_shot(self, shot_id: str, meta: dict[str, Any]) -> dict[str, Any]:
+        raise ShotError(self.reason, retryable=False)
+
+    async def fetch_shot(self, shot_id: str) -> tuple[bytes, dict[str, Any]]:
+        raise ShotError(self.reason, retryable=False)
+
+    async def release_shot(self, shot_id: str) -> None:
+        return None
+
+    async def record_refusal(self) -> str | None:
+        return self.reason
+
+    async def _record_post(self, op: str, body: dict[str, Any],
+                           timeout: float) -> dict[str, Any]:
+        raise RecordError(self.reason)
+
+    async def record_status(self, rec_id: str) -> dict[str, Any]:
+        raise RecordError(self.reason)
+
+    async def record_fetch(self, rec_id: str, name: str, dest: Path) -> tuple[int, str]:
+        raise RecordError(self.reason)
+
+    async def record_delete(self, rec_id: str, name: str) -> bool:
+        return False
+
+
+def _recognise(status: dict[str, Any]) -> CameraStreamerNode | None:
+    """The adapter for the wire a ``GET /status`` answer names: today's
+    (`"app": "camerastreamer"`), EasyScanner's hosted protocol in a version
+    this server speaks, or a refusal for one it does not; None when the
+    answer is not a capture node's."""
+    if status.get("app") == _NODE_APP:
+        return CAMERASTREAMER
+    protocol, version = status.get("protocol"), status.get("protocol_version")
+    if protocol == _HOSTED:
+        if version in _HOSTED_VERSIONS and not isinstance(version, bool):
+            return EASYSCANNER
+        return RefusedNode(
+            f"the phone speaks {_HOSTED} version {version!r}; this server speaks version "
+            f"{', '.join(str(v) for v in sorted(_HOSTED_VERSIONS))} — update the server")
+    if status.get("app") == "easyscanner":
+        return RefusedNode(
+            f"the phone is EasyScanner in a protocol this server does not speak "
+            f"({protocol!r}) — update the server, or the app")
+    return None
+
 
 def _node_answer(resp: httpx.Response) -> CameraStreamerNode | bool | None:
     """The adapter for the capture node a ``GET /status`` answer comes from;
@@ -662,8 +819,8 @@ def _node_answer(resp: httpx.Response) -> CameraStreamerNode | bool | None:
     neither (a 5xx: something answers, but is failing)."""
     if resp.status_code >= 500:
         return None
-    if resp.status_code == 200 and _body(resp).get("app") == _NODE_APP:
-        return CAMERASTREAMER
+    if resp.status_code == 200:
+        return _recognise(_body(resp)) or False
     return False
 
 
@@ -730,6 +887,9 @@ async def require_ready() -> None:
         raise CameraError("camera_url is not configured — set the camera URL in "
                           "Machine config → Connections")
     if await is_capture_node():
+        node = await _node()
+        if isinstance(node, RefusedNode):
+            raise ShotError(node.reason, retryable=False)
         await require_locked_node()
 
 
@@ -891,7 +1051,8 @@ async def record_refusal() -> str | None:
 
 async def record_open(rec_id: str, rig: str, film: dict[str, Any]) -> dict[str, Any]:
     """Open recording ``rec_id``: the node sets the encoder up on the locked
-    camera and starts logging the rig at ``rig`` (its address). ``film`` is
+    camera and starts logging the rig at ``rig`` (its address) — a hosted
+    node, its clock exchanges with that rig's `GET /poses?max=0`. ``film`` is
     `chunk_s`, `fps`, `bitrate`, `bitrate_mode` and, when not the locked
     profile's, `exposure_ns` / `iso`. Opening the same open id again is
     answered as it is. Raises `RecordError` — 409 another recording is open,

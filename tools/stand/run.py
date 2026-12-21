@@ -57,7 +57,7 @@ class _Server(uvicorn.Server):
 async def serve(args: argparse.Namespace) -> None:
     the_rig = rig.Rig(az_dps=args.az_dps, el_dps=args.el_dps,
                       landing_noise_deg=args.landing_noise)
-    node = camera.Node(the_rig, camera.Scene(), locked=not args.unlocked)
+    node = camera.Node(the_rig, camera.Scene(), locked=not args.unlocked, wire=args.wire)
     apps = [(rig.create_app(the_rig), args.rig_port), (camera.create_app(node), args.camera_port)]
     servers = [_Server(uvicorn.Config(app, host=args.host, port=port, log_level="warning",
                                       ws="websockets")) for app, port in apps]
@@ -77,6 +77,9 @@ def main() -> None:
                    help="spread of where a move lands, deg")
     p.add_argument("--unlocked", action="store_true",
                    help="start the camera on auto (Lock it from the UI before a scan)")
+    p.add_argument("--wire", choices=camera.WIRES, default="camerastreamer",
+                   help="the capture node's wire: today's (default), or EasyScanner's "
+                        "hosted protocol (easyscanner.hosted v1)")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     if args.data is not None:
